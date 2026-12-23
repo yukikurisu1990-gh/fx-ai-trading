@@ -448,6 +448,21 @@ class TestEmergencyFlatPositions:
         assert "STILL OPEN: EUR_USD long" in capsys.readouterr().err
         assert set(self._closed(engine)) == {"o2"}
 
+    def test_unreadable_after_the_closes_is_not_flat(self, db, tmp_path, capsys) -> None:
+        _, url = db
+        broker = _FakeBroker([_held("EUR_USD")])
+        place_order = broker.place_order
+
+        def then_unreadable(request):
+            broker.unreadable = True
+            return place_order(request)
+
+        broker.place_order = then_unreadable
+        assert self._flat(broker, url, tmp_path) is False
+        printed = capsys.readouterr()
+        assert "STILL OPEN: unknown" in printed.err
+        assert "no open positions" not in printed.out
+
     def test_a_smaller_broker_position_does_not_close_the_db_row(
         self, db, tmp_path, capsys
     ) -> None:

@@ -364,7 +364,7 @@ BrokerPosition:
 ```
 
 - **Critical Invariant (決済注文)**: 建玉を閉じる注文はすべて `reduce_only=True`。Broker はこの注文で建玉を新規に作っても増やしてもならない（broker 側の SL / TP と競合しても反対建玉を作らない）
-- **Critical Invariant (照会)**: `find_order` が `None` を返してよいのは、broker がその注文の不存在を明示したときだけ。照会の失敗は例外とする（「分からない」を「出ていない」と読まない）。`find_close_price` の `None` は「broker が答えられない」、照会の失敗は例外
+- **Critical Invariant (照会)**: `find_order` が `None` を返してよいのは、broker がその注文の不存在を明示したときだけ。照会の失敗は例外とする（「分からない」を「出ていない」と読まない）。`find_close_price` の `None` は「broker が答えられない」、照会の失敗と、まだ閉じていない取引は例外
 - **Critical Invariant (数量)**: 保有中の建玉は必ず `units > 0`。読めない数量を 0（flat）として返さない
 - **Purpose**: broker 通信の抽象。OANDA / Paper / Mock で差し替え
 - **Critical Invariant (6.18)**: `place_order` 内部で `self.account_type == self._startup_verified_type` を assert、不一致で `AccountTypeMismatch` 例外 + safe_stop(account_type_mismatch_runtime) 発火

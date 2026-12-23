@@ -240,7 +240,10 @@ class OandaBroker(BrokerBase):
         )
 
     def find_close_price(self, client_order_id: str) -> float | None:
-        """Average close price of the trade the order opened; None if unknown."""
+        """Average close price of the trade the order opened; None if unknown.
+
+        Raises while OANDA still reports the trade as not closed.
+        """
         try:
             order = self._api_client.get_order_by_client_id(self._account_id, client_order_id)
             trade_id = order.get("tradeOpenedID")
@@ -251,10 +254,10 @@ class OandaBroker(BrokerBase):
             if exc.code == 404:
                 return None
             raise
+        if trade.get("state") != "CLOSED":
+            raise RuntimeError(f"OANDA trade {trade_id} is {trade.get('state')!r}, not closed")
         price = trade.get("averageClosePrice")
-        if trade.get("state") != "CLOSED" or price is None:
-            return None
-        return float(price)
+        return None if price is None else float(price)
 
     def get_positions(self, account_id: str) -> list[BrokerPosition]:
         raw = self._api_client.list_open_positions(account_id)
@@ -262,10 +265,10 @@ class OandaBroker(BrokerBase):
         for entry in raw:
             instrument = entry.get("instrument", "")
             for side_key, side_label in (("long", "long"), ("short", "short")):
-                side_payload = entry.get(side_key) or {}
-                units_str = side_payload.get("units")
-                if units_str is None:
+                side_payload = entry.get(side_key)
+                if side_payload is None:
                     continue
+                units_str = side_payload.get("units")
                 try:
                     units = abs(_parse_units(units_str))
                 except ValueError:
@@ -356,7 +359,7 @@ class OandaBroker(BrokerBase):
                 client_order_id=client_order_id,
                 broker_order_id=str(fill_tx.get("orderID") or create_tx.get("id", "")),
                 status="filled",
-                filled_units=abs(_parse_units(fill_tx.get("units", 0))),
+                filled_units=abs(_parse_units(fill_tx["units"])),
                 fill_price=float(price_raw) if price_raw is not None else None,
                 message=None,
                 filled_at=_parse_time(fill_tx.get("time")),

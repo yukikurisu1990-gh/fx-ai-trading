@@ -351,6 +351,7 @@ def _open_live_position(
     Returns the order_id (str) on success.  Returns None when:
       - direction is unknown
       - instrument is already open (no pyramiding)
+      - the operator halted entries (the order is not sent)
       - OANDA did not fill the order, or the outcome is unknown
       - the fill could not be recorded (retried on the next exit pass)
     """
@@ -395,6 +396,11 @@ def _open_live_position(
         tp=tp,
         sl=sl,
     )
+    # Again after the DB writes above, which can be slow.
+    if entry_halt.active(_ENTRY_HALT_PATH) is not None:
+        _log.warning("live_open: halted by the operator — order_id=%s not sent", order_id)
+        orders_repo.update_status(order_id, "FAILED", orders_context)
+        return None
     result: OrderResult | None
     unknown_reason = ""
     unresolved[order_id] = (instrument, clock.now())
@@ -584,7 +590,8 @@ def _resolve_unknown_order(
     """Settle one order; False when its outcome is still unknown.
 
     An order the broker does not know is FAILED only after a grace period: the
-    request may still have been on its way when it was first looked up.
+    request may still have been on its way when it was first looked up.  It
+    stays unknown while the broker holds a position the DB cannot explain.
     A position adopted here has no entry in the TP/SL map; the TP/SL attached
     at the broker and the time stop govern it.
     """
@@ -596,6 +603,15 @@ def _resolve_unknown_order(
     result = broker.find_order(client_order_id)
     if result is None:
         if clock.now() - first_seen < _UNKNOWN_ORDER_GRACE:
+            return False
+        held = {p.instrument for p in broker.get_positions(order["account_id"])}
+        if instrument in held - set(state_manager.open_instruments()):
+            _log.error(
+                "unknown order %s: the broker does not know it but holds %s, which the DB does "
+                "not — close or explain that position; entries stay blocked",
+                order_id,
+                instrument,
+            )
             return False
         ended = "never reached the broker"
     elif not _is_final(result):
@@ -618,6 +634,8 @@ def _resolve_unknown_order(
         # The DB contradicts the broker, and the broker decides what is held.
         _log.error("order %s is FILLED in the DB but %s at the broker", order_id, ended)
         return True
+    if order["status"] == "FAILED":
+        return True  # written earlier, although the write appeared to fail
     _log.warning("unknown order %s %s — FAILED", order_id, ended)
     orders_repo.update_status(order_id, "FAILED", orders_context)
     return True
@@ -641,7 +659,7 @@ def _live_entry_block_reason(
         return "broker_positions_unreadable"
     if instrument in held - set(state_manager.open_instruments()):
         return "position_unknown_to_db"
-    # Last, so that nothing slow sits between this check and the order.
+    # Checked once more right before the order is sent.
     halt = entry_halt.active(_ENTRY_HALT_PATH)
     if halt is not None:
         _log.warning("live entry: halted by the operator: %s", halt)

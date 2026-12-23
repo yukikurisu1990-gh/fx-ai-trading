@@ -462,6 +462,27 @@ class TestRunCycle:
         assert runner.state.daily_trades == 0
         assert broker.closes == []
 
+    def test_flat_is_trusted_only_after_waiting(self, monkeypatch):
+        broker = _CycleBroker(reply=TimeoutError("lost"), found=None)
+        waits = []
+
+        def fill_arrives(seconds):
+            waits.append(seconds)
+            broker.held = [_HELD]
+
+        monkeypatch.setattr("scripts.run_volume_mode.time.sleep", fill_arrives)
+        runner, _ = self._run(broker)
+        assert waits[0] == 60.0
+        assert runner.state.halt_reason == "open_unconfirmed"
+
+    def test_does_not_start_on_an_existing_position(self):
+        broker = _CycleBroker(held=[_HELD])
+        log = _FakeLog()
+        feed = _FakeQuoteFeed(_FakeQuote(bid=150.000, ask=150.005))
+        runner = VolumeRunner(_cfg(dry_run=False), broker, feed, log)  # type: ignore[arg-type]
+        assert runner.run() == 2
+        assert broker.requests == []
+
     def test_failed_open_that_left_a_position_is_closed_and_halts(self):
         broker = _CycleBroker(reply=TimeoutError("lost"), found=None, held=[_HELD])
         runner, _ = self._run(broker)

@@ -108,7 +108,8 @@ class OandaAPIClient:
 
         request = positions.OpenPositions(accountID=account_id)
         response = self._api.request(request)
-        return list(response.get("positions", []))
+        # A reply without the list is not an empty account.
+        return list(response["positions"])
 
     def close_position(
         self,

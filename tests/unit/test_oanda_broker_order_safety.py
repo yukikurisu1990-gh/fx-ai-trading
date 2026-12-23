@@ -143,6 +143,24 @@ class TestOddReplies:
         broker, _ = _broker(self._positions(value))
         assert [p.units for p in broker.get_positions("acc")] == [math.inf]
 
+    def test_a_side_without_a_size_is_not_flat(self) -> None:
+        reply = self._positions("1000")
+        del reply["positions"][0]["long"]["units"]
+        broker, _ = _broker(reply)
+        assert [p.units for p in broker.get_positions("acc")] == [math.inf]
+
+    @pytest.mark.parametrize("reply", [{}, {"errorMessage": "x"}])
+    def test_a_reply_without_the_list_is_not_flat(self, reply: dict[str, Any]) -> None:
+        broker, _ = _broker(reply)
+        with pytest.raises(KeyError):
+            broker.get_positions("acc")
+
+    def test_a_fill_without_a_size_is_not_a_result(self) -> None:
+        reply = {"orderFillTransaction": {"id": "8", "orderID": "7", "price": "1.1"}}
+        broker, _ = _broker(reply)
+        with pytest.raises(KeyError):
+            broker.place_order(_request())
+
     def test_unreadable_pnl_is_nan(self) -> None:
         reply = self._positions("1000")
         del reply["positions"][0]["long"]["unrealizedPL"]
@@ -189,7 +207,6 @@ class TestFindClosePrice:
         "replies",
         [
             [{"order": {"id": "7", "state": "FILLED"}}],  # it opened no trade
-            [_ORDER, {"trade": {"id": "9", "state": "OPEN", "averageClosePrice": "149.5"}}],
             [_ORDER, {"trade": {"id": "9", "state": "CLOSED"}}],
             [V20Error(404, '{"errorMessage": "not found"}')],
         ],
@@ -201,6 +218,13 @@ class TestFindClosePrice:
     def test_other_errors_raise(self) -> None:
         broker, _ = _broker(V20Error(503, '{"errorMessage": "unavailable"}'))
         with pytest.raises(V20Error):
+            broker.find_close_price("CID1")
+
+    def test_a_trade_that_is_still_open_is_not_a_close(self) -> None:
+        broker, _ = _broker(
+            self._ORDER, {"trade": {"id": "9", "state": "OPEN", "averageClosePrice": "149.5"}}
+        )
+        with pytest.raises(RuntimeError, match="not closed"):
             broker.find_close_price("CID1")
 
 

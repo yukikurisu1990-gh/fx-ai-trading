@@ -166,7 +166,8 @@ class Broker(ABC):
     def find_close_price(self, client_order_id: str) -> float | None:
         """Average price at which the trade opened by this order was closed.
 
-        None means the broker cannot say; a failed lookup raises.
+        None means the broker cannot say.  A failed lookup raises, and so does
+        a trade the broker still reports as open.
         """
         return None
 

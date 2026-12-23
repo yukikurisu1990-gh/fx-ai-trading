@@ -702,6 +702,31 @@ class TestExitPass:
             detail = conn.execute(text("SELECT reasons FROM close_events")).scalar_one()
         assert ("estimated" in detail) is (actual is None)
 
+    def test_an_unknown_loss_blocks_entries(self, world: _World) -> None:
+        world.add_close(None)
+        assert world.exit_pass(_Broker()) is False
+
+    def test_an_order_404_is_not_failed_while_its_position_exists(self, world: _World) -> None:
+        world.add_order("o1", "SUBMITTED")
+        world.restart()
+        world.clock.at += timedelta(minutes=5)
+        broker = _Broker(found=None, held=[_held()])
+        world.resolve(broker)
+        assert world.orders.get_by_order_id("o1")["status"] == "SUBMITTED"
+        assert "o1" in world.unresolved
+        broker.held = []
+        world.resolve(broker)
+        assert world.orders.get_by_order_id("o1")["status"] == "FAILED"
+        assert world.unresolved == {}
+
+    def test_a_failed_order_whose_write_seemed_to_fail_is_settled(self, world: _World) -> None:
+        world.add_order("o1", "SUBMITTED")
+        world.restart()
+        world.orders.update_status("o1", "FAILED", MagicMock())
+        world.clock.at += timedelta(minutes=5)
+        assert world.resolve(_Broker(found=None)) is True
+        assert world.unresolved == {}
+
     def test_one_unreadable_moment_blocks_this_pass(self, world: _World) -> None:
         world.add_position()
         broker = _Broker(held=[_held()])
@@ -940,6 +965,20 @@ class TestRunWiring:
         broker = _Broker(reply=_result("filled"), found=ConnectionError("down"))
         self._run(world, broker, self._one_bar)
         assert broker.requests == []
+
+    def test_a_halt_set_while_the_order_is_recorded_stops_it(self, world: _World) -> None:
+        broker = _Broker(reply=_result("filled"))
+        update_status = OrdersRepository.update_status
+
+        def halting(repo: OrdersRepository, order_id: str, status: str, context: Any) -> None:
+            entry_halt.engage(loop._ENTRY_HALT_PATH, reason="test", occurred_at=_MIDDAY)
+            update_status(repo, order_id, status, context)
+
+        with patch.object(OrdersRepository, "update_status", halting):
+            self._run(world, broker, self._one_bar)
+        assert broker.requests == []
+        with world.engine.connect() as conn:
+            assert conn.execute(text("SELECT status FROM orders")).scalars().all() == ["FAILED"]
 
     def test_engaged_brake_blocks_the_entry(self, world: _World) -> None:
         world.add_close(-9_001.0)
