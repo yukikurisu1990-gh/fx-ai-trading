@@ -24,6 +24,9 @@ class OrderRequest:
 
     client_order_id must be a ULID (6.4) for idempotency.
     side: 'long' | 'short'
+    reduce_only: True for every order that closes a position.  A broker must
+        never open or grow a position from such an order, so a close that
+        races a broker-side SL/TP cannot turn into a new opposite position.
     """
 
     client_order_id: str
@@ -34,11 +37,17 @@ class OrderRequest:
     tp: float | None = None
     sl: float | None = None
     expires_at: datetime | None = None
+    reduce_only: bool = False
 
 
 @dataclass(frozen=True)
 class OrderResult:
-    """Result of a place_order call."""
+    """Result of a place_order / find_order call.
+
+    status: 'filled' | 'pending' | 'rejected' | 'cancelled' (or an
+    adapter-specific failure value).  Only 'filled' means units changed hands.
+    filled_at: the broker's own fill time (UTC), when it reports one.
+    """
 
     client_order_id: str
     broker_order_id: str
@@ -46,6 +55,7 @@ class OrderResult:
     filled_units: int
     fill_price: float | None = None
     message: str | None = None
+    filled_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -59,11 +69,16 @@ class CancelResult:
 
 @dataclass(frozen=True)
 class BrokerPosition:
-    """A position as reported by the broker."""
+    """A position as reported by the broker.
+
+    units is > 0 for anything held: fractional when the broker says so, and
+    ``math.inf`` when the broker reports a position whose size cannot be read,
+    so that it is never mistaken for flat.
+    """
 
     instrument: str
     side: str
-    units: int
+    units: int | float
     avg_price: float
     unrealized_pl: float
 
@@ -137,6 +152,24 @@ class Broker(ABC):
     @abstractmethod
     def get_recent_transactions(self, since: str) -> list[BrokerTransactionEvent]:
         """Return transactions since the given bookmark."""
+
+    def find_order(self, client_order_id: str) -> OrderResult | None:
+        """Look an order up by the client ID it was submitted with.
+
+        Used after a submission whose outcome is unknown (timeout, dropped
+        connection).  Returns None only when the broker positively reports
+        that no such order exists; any other failure raises, because "could
+        not find out" must not be read as "was not placed".
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot look up orders by client ID")
+
+    def find_close_price(self, client_order_id: str) -> float | None:
+        """Average price at which the trade opened by this order was closed.
+
+        None means the broker cannot say.  A failed lookup raises, and so does
+        a trade the broker still reports as open.
+        """
+        return None
 
     # ------------------------------------------------------------------
     # Protected contract method (Decision 2.6.1-1)

@@ -126,6 +126,25 @@ class OrdersRepository(RepositoryBase):
             ).fetchall()
         return [{"order_id": row[0], "status": row[1]} for row in rows]
 
+    def list_unrecorded_fills(self, account_id: str) -> list[dict]:
+        """FILLED orders of *account_id* that never got a positions row.
+
+        An order whose position was closed since still has its rows, so it is
+        not returned.  Returns dicts with keys: order_id, instrument.
+        """
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT o.order_id, o.instrument FROM orders o"
+                    " WHERE o.account_id = :account_id AND o.status = 'FILLED'"
+                    "   AND o.client_order_id IS NOT NULL"
+                    "   AND NOT EXISTS (SELECT 1 FROM positions p WHERE p.order_id = o.order_id)"
+                    " ORDER BY o.created_at ASC"
+                ),
+                {"account_id": account_id},
+            ).fetchall()
+        return [{"order_id": row[0], "instrument": row[1]} for row in rows]
+
     def update_status(
         self,
         order_id: str,

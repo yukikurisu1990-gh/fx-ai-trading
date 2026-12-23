@@ -15,6 +15,25 @@ import pytest
 from fx_ai_trading.ops.two_factor import FixedTwoFactor
 
 
+class _EmptyBroker:
+    """A configured broker account without open positions."""
+
+    def get_positions(self, _account_id: str) -> list:
+        return []
+
+
+@pytest.fixture(autouse=True)
+def logs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep ctl away from the checkout's real logs and entry halt."""
+    from scripts import ctl
+
+    path = tmp_path / "logs"
+    monkeypatch.setattr(ctl, "_LOGS_DIR", path)
+    monkeypatch.setattr(ctl, "_ENTRY_HALT_FILE", path / "entry_halt.json")
+    monkeypatch.setattr(ctl, "_PID_FILE", path / "supervisor.pid")
+    return path
+
+
 @pytest.fixture()
 def notifier_log(tmp_path: Path):
     """Provide a temporary FileNotifier backed by a temp file."""
@@ -31,7 +50,13 @@ def _call_do_emergency_flat(two_factor, notifier_obj, log_file: Path) -> tuple[b
     from scripts.ctl import _do_emergency_flat  # type: ignore[import]
 
     clock = FixedClock(datetime(2026, 1, 1, tzinfo=UTC))
-    result = _do_emergency_flat(two_factor, notifier=notifier_obj, clock=clock)
+    result = _do_emergency_flat(
+        two_factor,
+        notifier=notifier_obj,
+        clock=clock,
+        env={},
+        broker=_EmptyBroker(),
+    )
     entries: list[dict] = []
     if log_file.exists():
         for line in log_file.read_text(encoding="utf-8").splitlines():

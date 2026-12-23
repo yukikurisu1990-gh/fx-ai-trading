@@ -23,6 +23,10 @@ Boundary alignment:
   - Other granularities (M15, H1, etc.) are accepted but alignment is
     computed relative to the granularity's seconds per bar.
 
+Idle callback: a consumer that must act on the clock and not only on a new
+bar passes ``on_idle``; it runs on the consumer's own thread about every
+``idle_interval_seconds`` while the feed waits.
+
 Deduplication: the last yielded bar's ``time_utc`` is remembered; the same
 bar is never yielded twice (guards against clock skew / early poll).
 """
@@ -31,7 +35,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -76,6 +80,9 @@ class OandaBarFeed:
         poll_interval_seconds: Seconds between re-polls while waiting for
             next boundary (default 5).
         max_bars: Maximum bars to yield before stopping (0 = unlimited).
+        on_idle: Called repeatedly while waiting for the next bar.  Its
+            exceptions are logged and do not stop the feed.
+        idle_interval_seconds: Pause between two ``on_idle`` calls.
     """
 
     def __init__(
@@ -87,6 +94,8 @@ class OandaBarFeed:
         poll_interval_seconds: int = 5,
         max_bars: int = 0,
         clock: Clock | None = None,
+        on_idle: Callable[[], None] | None = None,
+        idle_interval_seconds: float = 15.0,
     ) -> None:
         self._client = client
         self._instrument = instrument
@@ -96,6 +105,9 @@ class OandaBarFeed:
         self._stop_flag = False
         self._bar_seconds = _GRANULARITY_SECONDS.get(granularity, 300)
         self._clock: Clock = clock if clock is not None else WallClock()
+        self._on_idle = on_idle
+        self._idle_interval = idle_interval_seconds
+        self._next_idle = 0.0
 
     def stop(self) -> None:
         """Signal the feed to stop after the current bar."""
@@ -130,11 +142,31 @@ class OandaBarFeed:
                 bars_yielded,
                 sleep_for,
             )
-            time.sleep(sleep_for)
+            self._wait(sleep_for)
 
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    def _wait(self, seconds: float) -> None:
+        """Sleep for *seconds*, running ``on_idle`` between short naps."""
+        if self._on_idle is None:
+            time.sleep(seconds)
+            return
+        # The callback may take a while, so measure against a deadline
+        # instead of adding up naps: the next bar must not be missed.
+        deadline = time.monotonic() + seconds
+        while not self._stop_flag:
+            if time.monotonic() >= self._next_idle:
+                try:
+                    self._on_idle()
+                except Exception:
+                    _log.exception("OandaBarFeed: on_idle callback failed")
+                self._next_idle = time.monotonic() + self._idle_interval
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(self._idle_interval, remaining))
 
     def _fetch_latest_completed(self) -> Candle | None:
         """Fetch the latest COMPLETED bar from OANDA.

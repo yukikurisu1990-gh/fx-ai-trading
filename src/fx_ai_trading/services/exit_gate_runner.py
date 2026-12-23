@@ -56,6 +56,21 @@ Design decisions (Cycle 6.7c):
       unchanged.  Callers may include ``{"emergency_stop": True}`` to
       trigger immediate flat-all.
 
+  E6  Closing orders are ``reduce_only``: a close that races a
+      broker-side SL/TP is cancelled by the broker instead of opening the
+      opposite position, and is reported as ``broker_rejected``.
+
+  E7  ``session_close`` is a forced close like ``emergency_stop``: neither a
+      stale nor an unavailable quote may keep a position open past it.
+
+  E8  One position's failure, wherever it happens, does not stop the others
+      from being evaluated.  ``AccountTypeMismatchRuntime`` still aborts.
+
+  E9  With ``verify_broker_positions`` the broker's own position is read
+      before each close.  Unreadable or absent means no order is sent, and
+      never more units are sent than the broker holds.  Off by default
+      because the paper broker is rebuilt per pass and holds nothing.
+
 Append-only: StateManager.on_close() only inserts rows.  This runner
 never issues UPDATE or DELETE.
 """
@@ -72,8 +87,9 @@ from fx_ai_trading.common.clock import Clock
 from fx_ai_trading.common.exceptions import AccountTypeMismatchRuntime
 from fx_ai_trading.common.ulid import generate_ulid
 from fx_ai_trading.domain.broker import Broker, OrderRequest
-from fx_ai_trading.domain.price_feed import QuoteFeed, callable_to_quote_feed
+from fx_ai_trading.domain.price_feed import Quote, QuoteFeed, callable_to_quote_feed
 from fx_ai_trading.services.exit_policy import ExitPolicyService
+from fx_ai_trading.services.session_close import SessionClosePolicy
 from fx_ai_trading.services.state_manager import StateManager
 
 if TYPE_CHECKING:
@@ -100,9 +116,22 @@ class ExitGateRunResult:
                            ``stale_max_age_seconds``; close evaluation
                            skipped (no broker call, no on_close).
                            Bypassed when ``context['emergency_stop']``
-                           is truthy.
+                           or ``context['session_close']`` is truthy.
+      'quote_error'      — E8: no quote available; position not evaluated.
+      'policy_error'     — E8: the exit rules raised; no order sent.
       'closed'           — Broker accepted close; on_close written.
+      'close_unrecorded' — E8: Broker accepted close but on_close raised; the
+                           position is still open in the DB.
       'broker_rejected'  — Broker returned non-filled; no state change.
+      'partial_fill'     — Fewer units filled than requested; no state
+                           change, so the remainder is not forgotten.
+      'broker_error'     — E8: close order raised; outcome unknown, no
+                           state change.
+      'broker_unreadable' — E9: broker positions could not be read; no
+                           order sent.
+      'broker_flat'      — E9: the broker holds no such position (its own
+                           SL/TP closed it); no order sent, no state change
+                           because the exit price is unknown here.
     """
 
     instrument: str
@@ -130,6 +159,8 @@ def run_exit_gate(
     stale_max_age_seconds: float = 60.0,
     context: dict[str, Any] | None = None,
     supervisor: Supervisor | None = None,
+    session_close_policy: SessionClosePolicy | None = None,
+    verify_broker_positions: bool = False,
 ) -> list[ExitGateRunResult]:
     """Evaluate all open positions and close those where ExitPolicy fires.
 
@@ -160,13 +191,15 @@ def run_exit_gate(
                 Phase 9.X-K+1 production lever for B-2 price-based exits.
         stale_max_age_seconds: M-3c freshness threshold.  When
                  ``(clock.now() - quote.ts).total_seconds()`` exceeds
-                 this value AND ``context['emergency_stop']`` is falsy,
+                 this value AND the close is not forced (E7),
                  the position skips close evaluation and reports
                  ``outcome='noop_stale_quote'``.  Default 60s matches
                  the M-3 design memo's conservative paper / live OANDA
                  envelope and is intentionally a per-call argument
                  rather than an ``app_settings`` key (deferred).
-        context: Passed to ExitPolicyService.evaluate() unchanged.
+        context: Passed to ExitPolicyService.evaluate(), with
+                 ``session_close`` added for positions that
+                 *session_close_policy* says must be closed.
                  Pass ``{"emergency_stop": True}`` for M22 flat-all.
         supervisor: Optional Supervisor for safe_stop wiring (PR-5 / U-2).
                     When provided, an ``AccountTypeMismatchRuntime`` raised
@@ -178,6 +211,9 @@ def run_exit_gate(
                     without writing the close_event or invoking
                     ``state_manager.on_close`` for that position.  When
                     None, behaviour is unchanged from pre-PR-5.
+        session_close_policy: NY 17:00 flat rule; None disables it.
+        verify_broker_positions: E9.  Set for any broker that holds real
+                    positions.
 
     Returns:
         One ``ExitGateRunResult`` per open position evaluated.
@@ -208,25 +244,41 @@ def run_exit_gate(
         else callable_to_quote_feed(quote_feed, clock=clock)
     )
 
-    # M-3c: emergency_stop bypasses the stale gate so an operator
-    # flat-all is never blocked by an upstream feed outage.  Read once
-    # outside the loop — every position in this tick shares the same
-    # operator intent.
-    emergency_stop = bool(ctx.get("emergency_stop"))
-
     results: list[ExitGateRunResult] = []
 
     for pos in positions:
         holding_seconds = max(0, int((now - pos.open_time_utc).total_seconds()))
-        quote = qf.get_quote(pos.instrument)
-        age_seconds = (now - quote.ts).total_seconds()
+        pos_ctx = ctx
+        if session_close_policy is not None and session_close_policy.must_close(
+            now, pos.open_time_utc
+        ):
+            pos_ctx = {**ctx, "session_close": True}
+        # M-3c / E7: forced closes bypass the stale gate so a flat-all is
+        # never blocked by an upstream feed outage.
+        forced_close = bool(pos_ctx.get("emergency_stop") or pos_ctx.get("session_close"))
+        quote: Quote | None
+        try:
+            quote = qf.get_quote(pos.instrument)
+        except Exception as exc:  # noqa: BLE001 — E8
+            _log.warning("run_exit_gate: no quote for %s: %s", pos.instrument, exc)
+            if not forced_close:
+                results.append(
+                    ExitGateRunResult(
+                        instrument=pos.instrument,
+                        order_id=pos.order_id,
+                        outcome="quote_error",
+                    )
+                )
+                continue
+            quote = None
+        age_seconds = 0.0 if quote is None else (now - quote.ts).total_seconds()
 
         # M-3c: stale-quote gate.  Skip close evaluation entirely when
-        # the quote is older than the freshness threshold AND we are
-        # not in an emergency_stop bypass.  No broker call, no
+        # the quote is older than the freshness threshold AND the close
+        # is not forced.  No broker call, no
         # on_close — the position is reported as noop_stale_quote and
         # the next tick gets a fresh chance.
-        if age_seconds > stale_max_age_seconds and not emergency_stop:
+        if quote is not None and age_seconds > stale_max_age_seconds and not forced_close:
             _log.warning(
                 "run_exit_gate: stale quote — instrument=%s age=%.1fs "
                 "source=%s max_age=%.1fs; skipping close evaluation",
@@ -244,7 +296,9 @@ def run_exit_gate(
             )
             continue
 
-        current_price = quote.price
+        # Only a forced close gets here without a quote; the entry price keeps
+        # the SL/TP rules quiet so the recorded reason stays the forced one.
+        current_price = pos.avg_price if quote is None else quote.price
 
         # Use per-position TP/SL levels when available (Phase 9.X-K+1),
         # falling back to the global tp/sl for positions that pre-date
@@ -254,16 +308,29 @@ def run_exit_gate(
         else:
             pos_tp, pos_sl = tp, sl
 
-        decision = exit_policy.evaluate(
-            position_id=pos.order_id,
-            instrument=pos.instrument,
-            side=pos.side,
-            current_price=current_price,
-            tp=pos_tp,
-            sl=pos_sl,
-            holding_seconds=holding_seconds,
-            context=ctx,
-        )
+        try:
+            decision = exit_policy.evaluate(
+                position_id=pos.order_id,
+                instrument=pos.instrument,
+                side=pos.side,
+                current_price=current_price,
+                tp=pos_tp,
+                sl=pos_sl,
+                holding_seconds=holding_seconds,
+                context=pos_ctx,
+            )
+        except Exception:  # noqa: BLE001 — E8
+            _log.exception(
+                "run_exit_gate: exit rules failed for %s order=%s", pos.instrument, pos.order_id
+            )
+            results.append(
+                ExitGateRunResult(
+                    instrument=pos.instrument,
+                    order_id=pos.order_id,
+                    outcome="policy_error",
+                )
+            )
+            continue
 
         if not decision.should_exit:
             _log.debug(
@@ -287,15 +354,56 @@ def run_exit_gate(
             for i, r in enumerate(decision.reasons)
         ]
 
-        close_request = OrderRequest(
-            client_order_id=generate_ulid(),
-            account_id=account_id,
-            instrument=pos.instrument,
-            side=_CLOSE_SIDE[pos.side],
-            size_units=pos.units,
-        )
+        close_units = pos.units
+        if verify_broker_positions:
+            skipped: str | None = None
+            try:
+                held = sum(
+                    p.units
+                    for p in broker.get_positions(account_id)
+                    if p.instrument == pos.instrument and p.side == pos.side
+                )
+            except Exception as exc:  # noqa: BLE001 — E9
+                _log.error(
+                    "run_exit_gate: broker positions unreadable, close of %s order=%s not sent: %s",
+                    pos.instrument,
+                    pos.order_id,
+                    exc,
+                )
+                skipped = "broker_unreadable"
+            else:
+                if held <= 0:
+                    _log.warning(
+                        "run_exit_gate: broker holds no %s %s, close of order=%s not sent",
+                        pos.side,
+                        pos.instrument,
+                        pos.order_id,
+                    )
+                    skipped = "broker_flat"
+                close_units = min(pos.units, held)
+            if skipped is not None:
+                results.append(
+                    ExitGateRunResult(
+                        instrument=pos.instrument,
+                        order_id=pos.order_id,
+                        outcome=skipped,
+                        primary_reason=decision.primary_reason,
+                    )
+                )
+                continue
+
+        client_order_id = generate_ulid()
         try:
-            result = broker.place_order(close_request)
+            result = broker.place_order(
+                OrderRequest(
+                    client_order_id=client_order_id,
+                    account_id=account_id,
+                    instrument=pos.instrument,
+                    side=_CLOSE_SIDE[pos.side],
+                    size_units=close_units,
+                    reduce_only=True,
+                )
+            )
         except AccountTypeMismatchRuntime as exc:
             # PR-5 (U-2): Mid-flight account_type drift detected by the
             # broker's pre-place_order assertion (Decision 2.6.1-1).  Per
@@ -314,7 +422,7 @@ def run_exit_gate(
                     "actual_account_type": broker.account_type,
                     "expected_account_type": None,
                     "instrument": pos.instrument,
-                    "client_order_id": close_request.client_order_id,
+                    "client_order_id": client_order_id,
                     "detail": str(exc),
                 }
                 # Never let a downstream safe_stop bug swallow the
@@ -326,6 +434,40 @@ def run_exit_gate(
                         payload=payload,
                     )
             raise
+        except Exception as exc:  # noqa: BLE001 — E8
+            _log.error(
+                "run_exit_gate: close order failed for %s order=%s (outcome unknown): %s",
+                pos.instrument,
+                pos.order_id,
+                exc,
+            )
+            results.append(
+                ExitGateRunResult(
+                    instrument=pos.instrument,
+                    order_id=pos.order_id,
+                    outcome="broker_error",
+                    primary_reason=decision.primary_reason,
+                )
+            )
+            continue
+
+        if result.status == "filled" and result.filled_units < pos.units:
+            _log.error(
+                "run_exit_gate: partial close for %s order=%s (%s of %s units); not recorded",
+                pos.instrument,
+                pos.order_id,
+                result.filled_units,
+                pos.units,
+            )
+            results.append(
+                ExitGateRunResult(
+                    instrument=pos.instrument,
+                    order_id=pos.order_id,
+                    outcome="partial_fill",
+                    primary_reason=decision.primary_reason,
+                )
+            )
+            continue
 
         if result.status != "filled":
             _log.warning(
@@ -349,10 +491,6 @@ def run_exit_gate(
         # so we apply the long/short sign explicitly.  When the broker
         # could not report a fill price, leave pnl_realized as None
         # rather than fabricate a value — the close itself still records.
-        assert pos.units > 0, (
-            f"OpenPositionInfo.units must be positive (got {pos.units}); "
-            "M-2 PnL math relies on unsigned units."
-        )
         if result.fill_price is None:
             pnl_realized: float | None = None
         else:
@@ -360,13 +498,29 @@ def run_exit_gate(
             pnl_realized = (result.fill_price - pos.avg_price) * pos.units * sign
 
         # Append-only state update (E1, E3).
-        state_manager.on_close(
-            order_id=pos.order_id,
-            instrument=pos.instrument,
-            reasons=reasons,
-            primary_reason_code=decision.primary_reason or "",
-            pnl_realized=pnl_realized,
-        )
+        try:
+            state_manager.on_close(
+                order_id=pos.order_id,
+                instrument=pos.instrument,
+                reasons=reasons,
+                primary_reason_code=decision.primary_reason or "",
+                pnl_realized=pnl_realized,
+            )
+        except Exception:  # noqa: BLE001 — E8
+            _log.exception(
+                "run_exit_gate: %s order=%s was closed at the broker but not recorded",
+                pos.instrument,
+                pos.order_id,
+            )
+            results.append(
+                ExitGateRunResult(
+                    instrument=pos.instrument,
+                    order_id=pos.order_id,
+                    outcome="close_unrecorded",
+                    primary_reason=decision.primary_reason,
+                )
+            )
+            continue
         _log.info(
             "run_exit_gate: closed %s order=%s reason=%s holding=%ds",
             pos.instrument,

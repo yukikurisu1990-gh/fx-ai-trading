@@ -24,6 +24,7 @@ existing tests that only assert a single price per observation.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Protocol
 
 from fx_ai_trading.adapters.broker.base import BrokerBase
@@ -197,6 +198,18 @@ class PaperBroker(BrokerBase):
     def _update_position(self, request: OrderRequest, fill_price: float) -> None:
         key = request.instrument
         existing = self._positions.get(key)
+        if request.reduce_only:
+            # Never opens or grows a position.  The register is empty after a
+            # restart while the DB still holds paper positions, so a missing
+            # entry is not an error here.
+            if existing is None or existing.side == request.side:
+                return
+            remaining = existing.units - request.size_units
+            if remaining <= 0:
+                del self._positions[key]
+            else:
+                self._positions[key] = replace(existing, units=remaining)
+            return
         if existing is None:
             self._positions[key] = BrokerPosition(
                 instrument=request.instrument,

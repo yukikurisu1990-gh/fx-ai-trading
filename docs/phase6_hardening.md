@@ -428,7 +428,10 @@ Phase 7 以降で OAuth SSO / 双方向運用を追加。
 
 **Emergency Flat CLI**:
 - OS レベル CLI (`python scripts/ctl.py emergency-flat-all`) を提供
-- 全ポジション即時クローズ + 以降 reject モードに遷移
+- `OANDA_ACCESS_TOKEN` / `OANDA_ACCOUNT_ID` / `OANDA_ENVIRONMENT` が必要。欠けていれば 1 件も決済せずに拒否し、その旨を表示する
+- 2-factor 確認後の順序: ① 新規建ての停止 (`logs/entry_halt.json`) → ② journal / 通知 → ③ ブローカーが保有する全ポジションの reduce-only 決済 → ④ Supervisor の停止要求。どれかが失敗しても後続は実行し、最後に `PROBLEM:` として報告する
+- 新規建ての停止は `resume-from-safe-stop` まで続く。実注文を出すランナー (`run_paper_decision_loop.py` / `run_volume_mode.py`) が発注の直前に確認する (決済は続ける)。停止ファイルは checkout ごとなので、ctl はランナーと同じ checkout から実行する
+- 停止より前に送信済みの注文は、後から約定しうる。実行後にブローカーの画面で確認する
 - Dashboard UI 非依存
 
 ### 6.15 Execution TTL (Signal Expiration Contract)

@@ -26,7 +26,7 @@ Covers:
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -415,7 +415,7 @@ class TestAppendOnlyInvariant:
         sm.on_fill(order_id="o2", instrument="USDJPY", units=500, avg_price=150.0)
         assert len(_positions_rows(engine)) == 2
 
-        sm.on_fill(order_id="o1", instrument="EURUSD", units=200, avg_price=1.11)
+        sm.on_fill(order_id="o3", instrument="EURUSD", units=200, avg_price=1.11)
         assert len(_positions_rows(engine)) == 3  # add event, not an update
 
         sm.on_close(
@@ -431,7 +431,7 @@ class TestAppendOnlyInvariant:
         """All prior open/add rows persist after a close — immutable timeline."""
         sm = _make_sm(engine)
         sm.on_fill(order_id="o1", instrument="EURUSD", units=1000, avg_price=1.10)
-        sm.on_fill(order_id="o1", instrument="EURUSD", units=500, avg_price=1.11)
+        sm.on_fill(order_id="o2", instrument="EURUSD", units=500, avg_price=1.11)
         sm.on_close(
             order_id="o1",
             instrument="EURUSD",
@@ -526,6 +526,55 @@ class TestOnCloseConsistency:
 
 
 # --- on_close atomicity (Cycle 6.7d I-03) ------------------------------------
+
+
+class TestRepeatedWrites:
+    """A write repeated after a crash or a lost answer must change nothing."""
+
+    def _fill(self, sm: StateManager, **kwargs) -> str:
+        return sm.on_fill(order_id="o1", instrument="EURUSD", units=1000, avg_price=1.10, **kwargs)
+
+    def _close(self, sm: StateManager) -> tuple[str, str]:
+        return sm.on_close(order_id="o1", instrument="EURUSD", reasons=[], primary_reason_code="sl")
+
+    def test_fill(self, engine) -> None:
+        first = self._fill(_make_sm(engine))
+        assert self._fill(_make_sm(engine)) == first
+        assert len(_positions_rows(engine)) == len(_outbox_rows(engine)) == 1
+
+    def test_fill_after_the_close_does_not_reopen(self, engine) -> None:
+        sm = _make_sm(engine)
+        self._fill(sm)
+        self._close(sm)
+        self._fill(sm)
+        assert sm.open_instruments() == frozenset()
+
+    def test_close(self, engine) -> None:
+        sm = _make_sm(engine)
+        self._fill(sm)
+        assert self._close(sm) == self._close(sm)
+        assert len(_close_events_rows(engine)) == 1
+        assert len(_positions_rows(engine)) == 2
+        assert len(_outbox_rows(engine)) == 3
+
+    def test_fill_leaves_nothing_behind_when_the_outbox_fails(self, engine, monkeypatch) -> None:
+        import fx_ai_trading.services.state_manager as sm_mod
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("simulated outbox failure")
+
+        monkeypatch.setattr(sm_mod, "enqueue_secondary_sync", broken)
+        with pytest.raises(RuntimeError, match="simulated outbox failure"):
+            self._fill(_make_sm(engine))
+        assert _positions_rows(engine) == []
+
+    @pytest.mark.parametrize("ago", [timedelta(minutes=5), timedelta(minutes=-5)])
+    def test_fill_time_is_the_brokers_but_never_in_the_future(self, engine, ago) -> None:
+        sm = _make_sm(engine)
+        self._fill(sm, filled_at=_NOW - ago)
+        with engine.connect() as conn:
+            stored = conn.execute(text("SELECT event_time_utc FROM positions")).scalar_one()
+        assert datetime.fromisoformat(str(stored)) == min(_NOW, _NOW - ago)
 
 
 class TestOnCloseAtomicity:

@@ -19,10 +19,14 @@ dependencies = [
     "oandapyV20>=0.7,<1.0",
     "psutil>=7.2.2",
     "psycopg[binary]>=3.1,<4.0",
+    # oandapyV20 imports six without declaring it.  It used to arrive through
+    # python-dateutil, which dropped it in 4.0; without it no order can be sent.
+    "six>=1.16,<2.0",
     "python-dotenv>=1.0,<2.0",
     "lightgbm>=4.3,<5.0",
     "pyyaml>=6.0,<7.0",
-    "scikit-learn>=1.4,<2.0",
+    # 1.10 removed LogisticRegression(penalty=), which the stage25 scripts pass.
+    "scikit-learn>=1.4,<1.10",
     "pyarrow>=15.0,<20.0",
     "sqlalchemy>=2.0,<3.0",
     "plotly>=5.0,<7.0",

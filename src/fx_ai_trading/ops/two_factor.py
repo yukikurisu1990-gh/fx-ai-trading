@@ -57,7 +57,7 @@ class ConsoleTwoFactor:
         if not matched:
             import click
 
-            click.echo("  Token mismatch — operation aborted.")
+            click.echo("  Token mismatch: operation aborted.")
         return matched
 
 

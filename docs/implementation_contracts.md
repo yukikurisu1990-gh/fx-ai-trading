@@ -332,6 +332,8 @@ Broker:
   account_type: str  # 'demo' | 'live' (6.18 必須プロパティ)
 
   place_order(request: OrderRequest) -> OrderResult
+  find_order(client_order_id: str) -> Optional[OrderResult]
+  find_close_price(client_order_id: str) -> Optional[float]
   cancel_order(order_id: str) -> CancelResult
   get_positions(account_id: str) -> list[BrokerPosition]
   get_pending_orders(account_id: str) -> list[BrokerOrder]
@@ -346,8 +348,24 @@ OrderRequest:
   tp: Optional[float]
   sl: Optional[float]
   expires_at: Optional[datetime]
+  reduce_only: bool = False
+
+OrderResult:
+  client_order_id: str
+  broker_order_id: str
+  status: str  # 'filled' | 'pending' | 'rejected' | 'cancelled' ほか adapter 固有の失敗値
+  filled_units: int
+  fill_price: Optional[float]
+  message: Optional[str]
+  filled_at: Optional[datetime]  # broker の約定時刻 (UTC)
+
+BrokerPosition:
+  units: int | float  # 端数あり。数量を読めない建玉は math.inf
 ```
 
+- **Critical Invariant (決済注文)**: 建玉を閉じる注文はすべて `reduce_only=True`。Broker はこの注文で建玉を新規に作っても増やしてもならない（broker 側の SL / TP と競合しても反対建玉を作らない）
+- **Critical Invariant (照会)**: `find_order` が `None` を返してよいのは、broker がその注文の不存在を明示したときだけ。照会の失敗は例外とする（「分からない」を「出ていない」と読まない）。`find_close_price` の `None` は「broker が答えられない」、照会の失敗と、まだ閉じていない取引は例外
+- **Critical Invariant (数量)**: 保有中の建玉は必ず `units > 0`。読めない数量を 0（flat）として返さない
 - **Purpose**: broker 通信の抽象。OANDA / Paper / Mock で差し替え
 - **Critical Invariant (6.18)**: `place_order` 内部で `self.account_type == self._startup_verified_type` を assert、不一致で `AccountTypeMismatch` 例外 + safe_stop(account_type_mismatch_runtime) 発火
 - **Critical Invariant (6.4)**: `client_order_id` は ULID、重複時の broker 側挙動で冪等性担保
@@ -770,7 +788,7 @@ get_service_mode(name: ServiceModeName) -> ServiceMode
   - クローズ側は元ポジションの逆サイド: long → short, short → long。
   - close_events の `order_id` FK は**エントリー注文の order_id**（呼び出し側が渡す）。
   - 1回の `execute()` で `close_events` への INSERT は**1行のみ**（部分決済不実装）。
-  - `emergency-flat-all` は M22 の ctl コマンド経由で `ExitExecutor.execute()` を呼ぶ（M14 はインターフェースのみ、ctl 統合は M22 スコープ）。
+  - `emergency-flat-all` は `ExitExecutor` を使わない。`services/emergency_flat.py` の `flatten_account()` が、broker の保有する建玉を `reduce_only` で決済し、約定を確認できた分だけを DB に記録する。
 - **Secret safety**: Broker credentials は `ExitExecutor` に持ち込まない（Broker 実装側の責任）。
 
 #### 2.15.3 `CloseEventsRepository` (Persistence)

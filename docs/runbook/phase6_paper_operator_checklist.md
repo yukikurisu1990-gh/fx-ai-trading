@@ -144,7 +144,7 @@
 | `DATABASE_URL` | 必須 | — | StateManager が読み書きする DB（`.env` から `python-dotenv` 経由で渡す運用は本ランナー側ではしない — 起動前に export しておく） |
 | `OANDA_ACCESS_TOKEN` | 必須 | — | OANDA REST トークン |
 | `OANDA_ACCOUNT_ID` | 必須 | — | OANDA account id（`StateManager` の account scope のデフォルトもこれ） |
-| `OANDA_ENVIRONMENT` | 任意 | `practice` | `practice` / `live`（本書スコープでは `practice` 固定） |
+| `OANDA_ENVIRONMENT` | 任意 | `practice` | `practice` / `live`（本書スコープでは `practice` 固定）。ランナーでは任意だが、`ctl emergency-flat-all` では**必須**（未設定なら 1 件も決済せずに拒否する）。緊急時に備えて必ず export しておく。**`ctl emergency-flat-all` が決済するのは、設定した OANDA 口座の実際の建玉である。** paper の建玉（DB の open 行だけ）は閉じず、`PROBLEM: ... DB row left open` と表示して失敗で終わる |
 | `PAPER_LOOP_INTERVAL_SECONDS` | 任意 | `5.0` | tick cadence |
 | `PAPER_LOOP_INSTRUMENT` | 任意 | `EUR_USD` | feed 構築対象 instrument |
 | `PAPER_LOOP_MAX_HOLDING_SECONDS` | 任意 | `86400` | `ExitPolicyService` の holding ceiling（24h） |
@@ -209,6 +209,11 @@ jq -c 'select(.event=="tick.error")' logs/paper_loop.jsonl
 | `noop` | `ExitPolicy` 非発火（保有継続） | `primary_reason` は `null` |
 | `noop_stale_quote` | M-3c stale-quote ガード発火（quote 古い、emergency_stop なし） | feed 健全性確認、`OANDA_ENVIRONMENT` 確認、次 tick で自動再試行 |
 | `broker_rejected` | broker が close を拒否 | broker 応答ログ確認、`positions(close)` は書かれない |
+| `quote_error` / `policy_error` | 価格の取得または exit 判定が失敗。その建玉だけ未評価で、注文は出ていない | log の例外を確認、次 tick で自動再試行 |
+| `broker_error` | close 注文が例外で終わり、約定したかどうか不明 | **broker 側の建玉を確認**。`positions(close)` は書かれない |
+| `close_unrecorded` | close は約定したが DB に記録できていない | **DB の状態を確認**。DB では open のまま残る |
+| `partial_fill` | 要求より少ない数量だけ約定 | `positions(close)` は書かれない。broker 側の残りを確認 |
+| `broker_flat` / `broker_unreadable` | broker に該当の建玉が無い / 建玉を読めない（実注文の `run_paper_decision_loop` だけで出る） | 注文は出ていない。`broker_flat` は次の照合で記録される |
 
 SafeStop の発火経路は本書 §6 と同一（このランナー側では SafeStop を発火させない — 既存 SafeStop wiring は `run_exit_gate` 内の PR-5 / U-2 経路のまま）。
 
@@ -341,7 +346,7 @@ python -m scripts.run_paper_entry_loop \
 | `DATABASE_URL` | ○ | — | §10.1 と同じ（StateManager / OrdersRepository が利用）|
 | `OANDA_ACCESS_TOKEN` | ○ | — | §10.1 と同じ（OandaQuoteFeed が利用）|
 | `OANDA_ACCOUNT_ID` | ○ | — | §10.1 と同じ |
-| `OANDA_ENVIRONMENT` | × | `practice` | §10.1 と同じ |
+| `OANDA_ENVIRONMENT` | × | `practice` | §10.1 と同じ（`ctl emergency-flat-all` では必須）|
 | `PAPER_ENTRY_INTERVAL_SECONDS` | × | `5.0` | `--interval` 未指定時の fallback |
 | `PAPER_ENTRY_STALE_AFTER_SECONDS` | × | `60.0` | `--stale-after-seconds` 未指定時の fallback |
 
