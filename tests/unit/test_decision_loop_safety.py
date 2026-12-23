@@ -890,6 +890,20 @@ class TestRunWiring:
         self._run(world, broker, feed)
         assert [r.reduce_only for r in broker.requests] == [True]
 
+    def test_timer_judges_the_stop_by_the_live_price(self, world: _World) -> None:
+        broker = _Account()
+        mid = {"EUR_USD": 1.10, "USD_JPY": 150.0}
+
+        def feed(on_idle: Any) -> Any:
+            yield SimpleNamespace(close=1.10, time_utc=_MIDDAY)
+            on_idle()
+            assert len(broker.held) == 1
+            mid["EUR_USD"] = 1.00  # no new bar: the last close is still 1.10
+            on_idle()
+
+        self._run(world, broker, feed, _fetch_live_quote=lambda _c, _a, inst: (0.5, mid[inst]))
+        assert broker.held == []
+
     @pytest.mark.parametrize(
         ("now", "sent"),
         [

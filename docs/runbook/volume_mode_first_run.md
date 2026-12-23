@@ -165,6 +165,14 @@ The runner will:
 
 If the runner does NOT exit within 60 seconds, escalate to 5.2.
 
+`ctl emergency-flat-all` closes every position in the configured OANDA account
+and creates `logs/entry_halt.json`. The runner keeps running but opens nothing
+(`entry_halt`) until `ctl resume-from-safe-stop` removes that file. Run ctl from
+the same checkout as the runner: the file belongs to one checkout.
+
+Each entry carries a broker-side SL, so a position is protected even if the
+runner dies.
+
 ### 5.2 Force-flatten via OANDA UI
 
 1. Open OANDA web platform → Positions → USD/JPY → Close.

@@ -448,6 +448,15 @@ class TestEmergencyFlatPositions:
         assert "STILL OPEN: EUR_USD long" in capsys.readouterr().err
         assert set(self._closed(engine)) == {"o2"}
 
+    def test_a_smaller_broker_position_does_not_close_the_db_row(
+        self, db, tmp_path, capsys
+    ) -> None:
+        engine, url = db
+        broker = _FakeBroker([_held("EUR_USD", units=400), _held("USD_JPY")])
+        self._flat(broker, url, tmp_path)
+        assert set(self._closed(engine)) == {"o2"}
+        assert "EUR_USD long 1000: open in the DB" in capsys.readouterr().err
+
     def test_one_unwritable_row_does_not_stop_the_others(
         self, db, tmp_path, capsys, monkeypatch
     ) -> None:

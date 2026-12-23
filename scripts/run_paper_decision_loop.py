@@ -975,8 +975,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Use OandaBroker (real OANDA REST API) for position opening instead "
             "of PaperBroker simulation. Requires live bar-feed mode (no "
-            "--replay-candles). The account type (demo/live) is determined by "
-            "the OANDA account tied to OANDA_ACCESS_TOKEN. Default False "
+            "--replay-candles). Always the practice environment. Default False "
             "(paper simulation)."
         ),
     )
@@ -2337,10 +2336,11 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
                                 )
                                 continue
 
-                    # Phase 9.X-J: daily DD brake, as evaluated by this bar's exit pass.
+                    # Phase 9.X-J: daily DD brake, reconcile and unresolved orders, as
+                    # evaluated by this bar's exit pass (which logs the reason).
                     if not entries_permitted:
                         _log.info(
-                            "daily_dd_brake: trade skipped",
+                            "entries blocked by the exit pass: trade skipped",
                             extra={"instrument": inst, "bar_time": bar.time_utc.isoformat()},
                         )
                         continue
