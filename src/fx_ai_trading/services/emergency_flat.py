@@ -9,6 +9,7 @@ for reconciliation, because its exit price is unknown here.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 
 from fx_ai_trading.common.ulid import generate_ulid
@@ -88,22 +89,27 @@ def _close(
 ) -> OrderResult | None:
     """Close one position; return the fill only when it was complete."""
     label = f"{position.instrument} {position.side} {position.units}"
-    request = OrderRequest(
-        client_order_id=generate_ulid(),
-        account_id=account_id,
-        instrument=position.instrument,
-        side=_CLOSE_SIDE[position.side],
-        size_units=position.units,
-        reduce_only=True,
-    )
+    if not math.isfinite(position.units):
+        report.problems.append(f"{label}: size unreadable, no order was sent")
+        return None
+    client_order_id = generate_ulid()
     result: OrderResult | None
     try:
-        result = broker.place_order(request)
+        result = broker.place_order(
+            OrderRequest(
+                client_order_id=client_order_id,
+                account_id=account_id,
+                instrument=position.instrument,
+                side=_CLOSE_SIDE[position.side],
+                size_units=position.units,
+                reduce_only=True,
+            )
+        )
     except Exception as exc:  # noqa: BLE001
         _log.exception("emergency-flat: close order failed for %s", label)
         # The order may have been filled although the reply was lost.
         try:
-            result = broker.find_order(request.client_order_id)
+            result = broker.find_order(client_order_id)
         except Exception as lookup_exc:  # noqa: BLE001
             report.problems.append(f"{label}: close outcome unknown: {exc}; {lookup_exc}")
             return None
@@ -142,13 +148,21 @@ def _record(
             if fill.fill_price is not None:
                 sign = 1 if info.side == "long" else -1
                 pnl = (fill.fill_price - info.avg_price) * info.units * sign
-            state_manager.on_close(
-                order_id=info.order_id,
-                instrument=info.instrument,
-                reasons=[{"priority": 1, "reason_code": "emergency_stop", "detail": ""}],
-                primary_reason_code="emergency_stop",
-                pnl_realized=pnl,
-            )
+            try:
+                state_manager.on_close(
+                    order_id=info.order_id,
+                    instrument=info.instrument,
+                    reasons=[{"priority": 1, "reason_code": "emergency_stop", "detail": ""}],
+                    primary_reason_code="emergency_stop",
+                    pnl_realized=pnl,
+                )
+            except Exception as exc:  # noqa: BLE001 — the other rows can still be recorded
+                _log.exception("emergency-flat: close of %s not recorded", info.order_id)
+                report.problems.append(
+                    f"{key[0]} {key[1]} {info.units}: closed at the broker, "
+                    f"but the DB row of order {info.order_id} was not updated: {exc}"
+                )
+                continue
             report.db_closed += 1
 
 

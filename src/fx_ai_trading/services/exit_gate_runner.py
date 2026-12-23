@@ -63,8 +63,8 @@ Design decisions (Cycle 6.7c):
   E7  ``session_close`` is a forced close like ``emergency_stop``: neither a
       stale nor an unavailable quote may keep a position open past it.
 
-  E8  One position's quote or broker failure does not stop the others from
-      being evaluated.  ``AccountTypeMismatchRuntime`` still aborts.
+  E8  One position's failure, wherever it happens, does not stop the others
+      from being evaluated.  ``AccountTypeMismatchRuntime`` still aborts.
 
   E9  With ``verify_broker_positions`` the broker's own position is read
       before each close.  Unreadable or absent means no order is sent, and
@@ -118,7 +118,10 @@ class ExitGateRunResult:
                            Bypassed when ``context['emergency_stop']``
                            or ``context['session_close']`` is truthy.
       'quote_error'      — E8: no quote available; position not evaluated.
+      'policy_error'     — E8: the exit rules raised; no order sent.
       'closed'           — Broker accepted close; on_close written.
+      'close_unrecorded' — E8: Broker accepted close but on_close raised; the
+                           position is still open in the DB.
       'broker_rejected'  — Broker returned non-filled; no state change.
       'partial_fill'     — Fewer units filled than requested; no state
                            change, so the remainder is not forgotten.
@@ -305,16 +308,29 @@ def run_exit_gate(
         else:
             pos_tp, pos_sl = tp, sl
 
-        decision = exit_policy.evaluate(
-            position_id=pos.order_id,
-            instrument=pos.instrument,
-            side=pos.side,
-            current_price=current_price,
-            tp=pos_tp,
-            sl=pos_sl,
-            holding_seconds=holding_seconds,
-            context=pos_ctx,
-        )
+        try:
+            decision = exit_policy.evaluate(
+                position_id=pos.order_id,
+                instrument=pos.instrument,
+                side=pos.side,
+                current_price=current_price,
+                tp=pos_tp,
+                sl=pos_sl,
+                holding_seconds=holding_seconds,
+                context=pos_ctx,
+            )
+        except Exception:  # noqa: BLE001 — E8
+            _log.exception(
+                "run_exit_gate: exit rules failed for %s order=%s", pos.instrument, pos.order_id
+            )
+            results.append(
+                ExitGateRunResult(
+                    instrument=pos.instrument,
+                    order_id=pos.order_id,
+                    outcome="policy_error",
+                )
+            )
+            continue
 
         if not decision.should_exit:
             _log.debug(
@@ -376,16 +392,18 @@ def run_exit_gate(
                 )
                 continue
 
-        close_request = OrderRequest(
-            client_order_id=generate_ulid(),
-            account_id=account_id,
-            instrument=pos.instrument,
-            side=_CLOSE_SIDE[pos.side],
-            size_units=close_units,
-            reduce_only=True,
-        )
+        client_order_id = generate_ulid()
         try:
-            result = broker.place_order(close_request)
+            result = broker.place_order(
+                OrderRequest(
+                    client_order_id=client_order_id,
+                    account_id=account_id,
+                    instrument=pos.instrument,
+                    side=_CLOSE_SIDE[pos.side],
+                    size_units=close_units,
+                    reduce_only=True,
+                )
+            )
         except AccountTypeMismatchRuntime as exc:
             # PR-5 (U-2): Mid-flight account_type drift detected by the
             # broker's pre-place_order assertion (Decision 2.6.1-1).  Per
@@ -404,7 +422,7 @@ def run_exit_gate(
                     "actual_account_type": broker.account_type,
                     "expected_account_type": None,
                     "instrument": pos.instrument,
-                    "client_order_id": close_request.client_order_id,
+                    "client_order_id": client_order_id,
                     "detail": str(exc),
                 }
                 # Never let a downstream safe_stop bug swallow the
@@ -435,7 +453,7 @@ def run_exit_gate(
 
         if result.status == "filled" and result.filled_units < pos.units:
             _log.error(
-                "run_exit_gate: partial close for %s order=%s (%d of %d units); not recorded",
+                "run_exit_gate: partial close for %s order=%s (%s of %s units); not recorded",
                 pos.instrument,
                 pos.order_id,
                 result.filled_units,
@@ -473,10 +491,6 @@ def run_exit_gate(
         # so we apply the long/short sign explicitly.  When the broker
         # could not report a fill price, leave pnl_realized as None
         # rather than fabricate a value — the close itself still records.
-        assert pos.units > 0, (
-            f"OpenPositionInfo.units must be positive (got {pos.units}); "
-            "M-2 PnL math relies on unsigned units."
-        )
         if result.fill_price is None:
             pnl_realized: float | None = None
         else:
@@ -484,13 +498,29 @@ def run_exit_gate(
             pnl_realized = (result.fill_price - pos.avg_price) * pos.units * sign
 
         # Append-only state update (E1, E3).
-        state_manager.on_close(
-            order_id=pos.order_id,
-            instrument=pos.instrument,
-            reasons=reasons,
-            primary_reason_code=decision.primary_reason or "",
-            pnl_realized=pnl_realized,
-        )
+        try:
+            state_manager.on_close(
+                order_id=pos.order_id,
+                instrument=pos.instrument,
+                reasons=reasons,
+                primary_reason_code=decision.primary_reason or "",
+                pnl_realized=pnl_realized,
+            )
+        except Exception:  # noqa: BLE001 — E8
+            _log.exception(
+                "run_exit_gate: %s order=%s was closed at the broker but not recorded",
+                pos.instrument,
+                pos.order_id,
+            )
+            results.append(
+                ExitGateRunResult(
+                    instrument=pos.instrument,
+                    order_id=pos.order_id,
+                    outcome="close_unrecorded",
+                    primary_reason=decision.primary_reason,
+                )
+            )
+            continue
         _log.info(
             "run_exit_gate: closed %s order=%s reason=%s holding=%ds",
             pos.instrument,

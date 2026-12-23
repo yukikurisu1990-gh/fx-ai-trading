@@ -168,13 +168,13 @@ class StateManager:
     def open_position_details(self) -> list[OpenPositionInfo]:
         """Details of all currently-open positions for this account.
 
-        Returns one ``OpenPositionInfo`` per open instrument, carrying the
+        Returns one ``OpenPositionInfo`` per open order, carrying the
         data that ``run_exit_gate`` needs to evaluate ExitPolicy.
 
-        Cycle 6.7c constraint (L2): 1 order = 1 position.  Each active
-        position has exactly one ``event_type='open'`` row in the timeline
-        (paper-mode does not pyramid).  An open row is "still active" iff
-        no close row exists for the same order_id.
+        Cycle 6.7c constraint (L2): 1 order = 1 position.  Every 'open' or
+        'add' row is its own position, so each recorded fill reaches the exit
+        gate; several fills under one order_id are not supported.  A row is
+        "still active" iff no close row exists for the same order_id.
 
         Cycle 6.12 fix (R-1, 方針 B): selects the open row directly via
         ``NOT EXISTS (close for same order_id)``, which is order-independent.
@@ -192,10 +192,6 @@ class StateManager:
             ``{'buy', 'sell'}`` set raise ``KeyError`` (fail-fast):
             a corrupt direction is a contract violation that must
             surface, not be silently coerced.
-
-        Pyramiding (add rows) is paper-mode out of scope; if it lands later,
-        units/avg_price aggregation across (open, add*) per order_id will
-        require a separate change.
         """
         sql = text(
             """
@@ -204,7 +200,7 @@ class StateManager:
             FROM positions p
             LEFT JOIN orders o ON o.order_id = p.order_id
             WHERE p.account_id = :account_id
-              AND p.event_type = 'open'
+              AND p.event_type IN ('open', 'add')
               AND NOT EXISTS (
                   SELECT 1 FROM positions c
                   WHERE c.account_id = p.account_id
@@ -300,6 +296,7 @@ class StateManager:
         correlation_id: str | None = None,
         cycle_id: str | None = None,
         strategy_id: str | None = None,
+        filled_at: datetime | None = None,
     ) -> str:
         """Record a broker fill by appending to the positions timeline.
 
@@ -307,14 +304,34 @@ class StateManager:
         account (pyramiding), 'open' otherwise.  The distinction matters
         for on_close: it must close ALL open events for the position.
 
-        Returns the generated ``position_snapshot_id``.
+        1 order = 1 position (L2), so recording the same *order_id* again
+        writes nothing and returns the existing row's id: a caller that failed
+        half way can simply repeat the call.
+
+        *filled_at* is the broker's fill time when known; the default (and the
+        upper bound) is the current time.
+
+        Returns the ``position_snapshot_id``.
         """
         now = self._clock.now()
+        opened_at = now if filled_at is None else min(filled_at, now)
         existing = self.open_instruments()
         event_type = "add" if instrument in existing else "open"
 
         psid = generate_ulid()
+        # Both rows share one transaction, as in on_close (I-03).
         with self._engine.begin() as conn:
+            recorded = conn.execute(
+                text(
+                    "SELECT position_snapshot_id FROM positions"
+                    " WHERE account_id = :account_id AND order_id = :order_id"
+                    "   AND event_type IN ('open', 'add')"
+                ),
+                {"account_id": self._account_id, "order_id": order_id},
+            ).fetchone()
+            if recorded is not None:
+                _log.warning("StateManager.on_fill: order=%s is already recorded", order_id)
+                return recorded.position_snapshot_id
             conn.execute(
                 text(
                     """
@@ -337,33 +354,34 @@ class StateManager:
                     "event_type": event_type,
                     "units": units,
                     "avg_price": avg_price,
-                    "event_time_utc": now.isoformat(),
+                    "event_time_utc": opened_at.isoformat(),
                     "correlation_id": correlation_id,
                 },
             )
-        enqueue_secondary_sync(
-            self._engine,
-            table_name="positions",
-            primary_key=json.dumps([psid]),
-            version_no=0,
-            payload={
-                "position_snapshot_id": psid,
-                "order_id": order_id,
-                "account_id": self._account_id,
-                "instrument": instrument,
-                "event_type": event_type,
-                "units": units,
-                "avg_price": avg_price,
-                "event_time_utc": now.isoformat(),
-                "correlation_id": correlation_id,
-                "cycle_id": cycle_id,
-                "strategy_id": strategy_id,
-            },
-            sanitizer=_state_sanitizer,
-            clock=self._clock,
-        )
+            enqueue_secondary_sync(
+                self._engine,
+                conn=conn,
+                table_name="positions",
+                primary_key=json.dumps([psid]),
+                version_no=0,
+                payload={
+                    "position_snapshot_id": psid,
+                    "order_id": order_id,
+                    "account_id": self._account_id,
+                    "instrument": instrument,
+                    "event_type": event_type,
+                    "units": units,
+                    "avg_price": avg_price,
+                    "event_time_utc": opened_at.isoformat(),
+                    "correlation_id": correlation_id,
+                    "cycle_id": cycle_id,
+                    "strategy_id": strategy_id,
+                },
+                sanitizer=_state_sanitizer,
+                clock=self._clock,
+            )
         _log.debug(
-            "StateManager.on_fill: psid=%s instrument=%s event_type=%s units=%d",
+            "StateManager.on_fill: psid=%s instrument=%s event_type=%s units=%s",
             psid,
             instrument,
             event_type,
@@ -393,8 +411,15 @@ class StateManager:
                      Must not be empty.
 
         Returns:
-            Tuple (position_snapshot_id, close_event_id).
+            Tuple (position_snapshot_id, close_event_id).  An order that is
+            already closed is not closed twice; its existing ids are returned
+            (ctl's emergency flat and a running loop can book the same close).
         """
+        recorded = self._recorded_close(order_id)
+        if recorded is not None:
+            _log.warning("StateManager.on_close: order=%s is already closed", order_id)
+            return recorded
+
         now = self._clock.now()
 
         # Link to the most recent open/add snapshot for this order.  Read
@@ -584,23 +609,29 @@ class StateManager:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _recorded_close(self, order_id: str) -> tuple[str, str] | None:
+        """(position_snapshot_id, close_event_id) of this order's close, if any."""
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT p.position_snapshot_id, c.close_event_id"
+                    " FROM positions p"
+                    " LEFT JOIN close_events c"
+                    "   ON c.order_id = p.order_id"
+                    " WHERE p.account_id = :account_id AND p.order_id = :order_id"
+                    "   AND p.event_type = 'close'"
+                ),
+                {"account_id": self._account_id, "order_id": order_id},
+            ).fetchone()
+        return None if row is None else (row.position_snapshot_id, row.close_event_id)
+
     def _last_open_snapshot_id(self, *, order_id: str, instrument: str) -> str | None:
-        """Return the position_snapshot_id of the 'open' row for this order.
+        """Return the position_snapshot_id of this order's 'open' or 'add' row.
 
-        Cycle 6.12 fix (R-1, 方針 B): returns the unique 'open' row for
-        (account_id, order_id, instrument) — under L2 (1 order = 1 position)
-        each order_id has exactly one 'open' row, so no row ordering is
-        required.  Used by ``on_close`` to populate
-        ``close_events.position_snapshot_id`` as the audit link back to the
-        position's identity event.
-
-        The previous version ordered by ``event_time_utc DESC,
-        position_snapshot_id DESC`` to pick the latest 'open' or 'add' row,
-        which under same-millisecond ties depended on ULID lex order.
-        Because paper-mode does not pyramid, the new query is identity-
-        equivalent in practice; for hypothetical future pyramiding the
-        link target is the original open row, which remains the most
-        stable audit anchor.
+        Under L2 (1 order = 1 position) each order_id has exactly one such
+        row, so no row ordering is required (Cycle 6.12, R-1).  Used by
+        ``on_close`` to populate ``close_events.position_snapshot_id`` as the
+        audit link back to the position's identity event.
         """
         sql = text(
             """
@@ -609,7 +640,7 @@ class StateManager:
             WHERE account_id = :account_id
               AND order_id = :order_id
               AND instrument = :instrument
-              AND event_type = 'open'
+              AND event_type IN ('open', 'add')
             LIMIT 1
             """
         )

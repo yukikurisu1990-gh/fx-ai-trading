@@ -15,12 +15,19 @@ Supervisor-未起動時 (``is_running() is False``) は journal append のみ
 This PR is strictly additive: existing 2-factor gate behaviour and the
 FileNotifier event are unchanged and covered by
 ``tests/contract/test_emergency_flat_two_factor.py``.
+
+Also covers the flat itself: the entry halt set before the closes, and that
+no other failure keeps a position from being closed.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import math
+import os
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,6 +36,7 @@ import pytest
 from fx_ai_trading.adapters.notifier.file import FileNotifier
 from fx_ai_trading.common.clock import FixedClock
 from fx_ai_trading.domain.broker import BrokerPosition, OrderRequest, OrderResult
+from fx_ai_trading.ops import entry_halt
 from fx_ai_trading.ops.two_factor import FixedTwoFactor
 from fx_ai_trading.supervisor.safe_stop_journal import SafeStopJournal
 
@@ -102,6 +110,18 @@ def _held(instrument: str, side: str = "long", units: int = 1000) -> BrokerPosit
 
 
 # --- fixtures ----------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def logs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep ctl away from the checkout's real logs and entry halt."""
+    from scripts import ctl
+
+    path = tmp_path / "logs"
+    monkeypatch.setattr(ctl, "_LOGS_DIR", path)
+    monkeypatch.setattr(ctl, "_ENTRY_HALT_FILE", path / "entry_halt.json")
+    monkeypatch.setattr(ctl, "_PID_FILE", path / "supervisor.pid")
+    return path
 
 
 @pytest.fixture()
@@ -428,6 +448,26 @@ class TestEmergencyFlatPositions:
         assert "STILL OPEN: EUR_USD long" in capsys.readouterr().err
         assert set(self._closed(engine)) == {"o2"}
 
+    def test_one_unwritable_row_does_not_stop_the_others(
+        self, db, tmp_path, capsys, monkeypatch
+    ) -> None:
+        from fx_ai_trading.services.state_manager import StateManager
+
+        engine, url = db
+        on_close = StateManager.on_close
+
+        def flaky(self, **kwargs):
+            if kwargs["order_id"] == "o1":
+                raise OSError("disk full")
+            return on_close(self, **kwargs)
+
+        monkeypatch.setattr(StateManager, "on_close", flaky)
+        broker = _FakeBroker([_held("EUR_USD"), _held("USD_JPY")])
+        assert self._flat(broker, url, tmp_path) is False
+        assert broker.held == {}
+        assert set(self._closed(engine)) == {"o2"}
+        assert "the DB row of order o1 was not updated" in capsys.readouterr().err
+
     def test_unreadable_broker_sends_nothing(self, db, tmp_path, capsys) -> None:
         engine, url = db
         broker = _FakeBroker([_held("EUR_USD")], unreadable=True)
@@ -477,3 +517,152 @@ class TestEmergencyFlatPositions:
         )
         assert result is False
         assert broker.requests == []
+
+
+class _Raises:
+    """Every method call raises."""
+
+    def __getattr__(self, name: str):
+        def call(*_args, **_kwargs):
+            raise OSError(f"{name}: disk full")
+
+        return call
+
+
+class TestNothingPreventsTheCloses:
+    def _flat(self, broker, **overrides) -> bool:
+        from scripts.ctl import _do_emergency_flat  # type: ignore[import]
+
+        arguments = {
+            "clock": FixedClock(_FIXED_AT),
+            "process_manager": _FakeProcessManager(running=False),
+            "env": {"OANDA_ACCOUNT_ID": "acc-1", "OANDA_ENVIRONMENT": "practice"},
+            "broker": broker,
+        }
+        return _do_emergency_flat(FixedTwoFactor(True), **{**arguments, **overrides})
+
+    @pytest.mark.parametrize(
+        ("argument", "said"),
+        [
+            ("journal", "journal entry failed"),
+            ("notifier", "notification failed"),
+            ("process_manager", "Supervisor stop failed"),
+        ],
+    )
+    def test_a_failing_step_is_reported(self, capsys, argument, said) -> None:
+        broker = _FakeBroker([_held("EUR_USD")])
+        assert self._flat(broker, **{argument: _Raises()}) is False
+        assert broker.held == {}
+        assert said in capsys.readouterr().err
+
+    def test_unwritable_logs(self, logs_dir: Path, capsys) -> None:
+        logs_dir.write_text("a file where the directory should be")
+        broker = _FakeBroker([_held("EUR_USD")])
+        assert self._flat(broker) is False
+        assert broker.held == {}
+        err = capsys.readouterr().err
+        assert "ENTRY HALT" in err
+        assert "runners may open new positions" in err
+
+    def test_a_console_that_cannot_print(self, monkeypatch) -> None:
+        def broken(*_args, **_kwargs):
+            raise UnicodeEncodeError("cp932", "x", 0, 1, "no such character")
+
+        monkeypatch.setattr("scripts.ctl.click.echo", broken)
+        broker = _FakeBroker([_held("EUR_USD")])
+        assert self._flat(broker) is True
+        assert broker.held == {}
+
+    def test_a_database_that_fails_during_the_flat(self, tmp_path, capsys) -> None:
+        # An empty SQLite file: every query fails, after the closes went out.
+        broker = _FakeBroker([_held("EUR_USD")])
+        env = {"OANDA_ACCOUNT_ID": "acc-1", "DATABASE_URL": f"sqlite:///{tmp_path / 'empty.db'}"}
+        assert self._flat(broker, env=env) is False
+        assert broker.held == {}
+        assert "DB not fully updated" in capsys.readouterr().err
+
+    def test_a_broker_that_cannot_be_built_still_stops_the_supervisor(
+        self, monkeypatch, capsys
+    ) -> None:
+        def broken(_env):
+            raise RuntimeError("unexpected")
+
+        monkeypatch.setattr("scripts.ctl._build_flat_broker", broken)
+        pm = _FakeProcessManager(running=True)
+        assert self._flat(None, process_manager=pm) is False
+        assert pm.stop_calls == 1
+        assert "NO POSITION WAS CLOSED" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("units", [0.5, math.inf])
+    def test_an_odd_position_does_not_stop_the_others(self, capsys, units) -> None:
+        broker = _FakeBroker([_held("GBP_USD", units=units), _held("EUR_USD")])
+        flat = self._flat(broker)
+        assert ("EUR_USD", "long") not in broker.held
+        assert flat is (units == 0.5)
+        assert all(math.isfinite(r.size_units) for r in broker.requests)
+        err = capsys.readouterr().err
+        assert ("STILL OPEN: GBP_USD" in err) is (units == math.inf)
+
+
+class TestEntryHalt:
+    def test_is_set_before_the_first_close_and_stays(self, logs_dir: Path, journal) -> None:
+        from scripts.ctl import _do_emergency_flat  # type: ignore[import]
+
+        halt = logs_dir / "entry_halt.json"
+        seen: list[bool] = []
+
+        class _Watching(_FakeBroker):
+            def get_positions(self, account_id: str) -> list[BrokerPosition]:
+                seen.append(entry_halt.active(halt) is not None)
+                return super().get_positions(account_id)
+
+        _do_emergency_flat(
+            FixedTwoFactor(True),
+            clock=FixedClock(_FIXED_AT),
+            journal=journal[0],
+            process_manager=_FakeProcessManager(running=False),
+            env={},
+            broker=_Watching([_held("EUR_USD")]),
+        )
+        assert seen == [True, True]
+        assert entry_halt.active(halt) is not None
+
+    def test_rejected_2fa_does_not_halt(self, logs_dir: Path, journal, notifier) -> None:
+        _invoke(
+            two_factor=FixedTwoFactor(False),
+            notifier_obj=notifier[0],
+            journal_obj=journal[0],
+            process_manager=_FakeProcessManager(running=False),
+        )
+        assert entry_halt.active(logs_dir / "entry_halt.json") is None
+
+    def test_every_real_order_runner_watches_the_file_ctl_writes(self) -> None:
+        # In a fresh interpreter: the fixtures here redirect ctl's paths.
+        code = (
+            "from scripts import ctl, run_paper_decision_loop as loop, run_volume_mode as vol;"
+            "assert ctl._ENTRY_HALT_FILE == loop._ENTRY_HALT_PATH == vol.ENTRY_HALT_FILE;"
+            "assert ctl._ENTRY_HALT_FILE.is_absolute()"
+        )
+        root = Path(__file__).resolve().parents[2]
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(root / "src"), str(root)])}
+        subprocess.run([sys.executable, "-c", code], cwd=root, env=env, check=True)
+
+
+def test_account_and_environment_are_shown_before_the_challenge(capsys, journal) -> None:
+    from scripts.ctl import _do_emergency_flat  # type: ignore[import]
+
+    shown: list[str] = []
+
+    class _Challenge:
+        def run_challenge(self) -> bool:
+            shown.append(capsys.readouterr().out)
+            return False
+
+    _do_emergency_flat(
+        _Challenge(),  # type: ignore[arg-type]
+        journal=journal[0],
+        env={"OANDA_ACCOUNT_ID": "acc-1", "OANDA_ENVIRONMENT": "live"},
+        broker=_FakeBroker(),
+    )
+    assert "OANDA account: acc-1" in shown[0]
+    assert "OANDA environment: live" in shown[0]

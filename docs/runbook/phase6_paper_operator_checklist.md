@@ -144,7 +144,7 @@
 | `DATABASE_URL` | 必須 | — | StateManager が読み書きする DB（`.env` から `python-dotenv` 経由で渡す運用は本ランナー側ではしない — 起動前に export しておく） |
 | `OANDA_ACCESS_TOKEN` | 必須 | — | OANDA REST トークン |
 | `OANDA_ACCOUNT_ID` | 必須 | — | OANDA account id（`StateManager` の account scope のデフォルトもこれ） |
-| `OANDA_ENVIRONMENT` | 任意 | `practice` | `practice` / `live`（本書スコープでは `practice` 固定） |
+| `OANDA_ENVIRONMENT` | 任意 | `practice` | `practice` / `live`（本書スコープでは `practice` 固定）。ランナーでは任意だが、`ctl emergency-flat-all` では**必須**（未設定なら 1 件も決済せずに拒否する）。緊急時に備えて必ず export しておく |
 | `PAPER_LOOP_INTERVAL_SECONDS` | 任意 | `5.0` | tick cadence |
 | `PAPER_LOOP_INSTRUMENT` | 任意 | `EUR_USD` | feed 構築対象 instrument |
 | `PAPER_LOOP_MAX_HOLDING_SECONDS` | 任意 | `86400` | `ExitPolicyService` の holding ceiling（24h） |
@@ -341,7 +341,7 @@ python -m scripts.run_paper_entry_loop \
 | `DATABASE_URL` | ○ | — | §10.1 と同じ（StateManager / OrdersRepository が利用）|
 | `OANDA_ACCESS_TOKEN` | ○ | — | §10.1 と同じ（OandaQuoteFeed が利用）|
 | `OANDA_ACCOUNT_ID` | ○ | — | §10.1 と同じ |
-| `OANDA_ENVIRONMENT` | × | `practice` | §10.1 と同じ |
+| `OANDA_ENVIRONMENT` | × | `practice` | §10.1 と同じ（`ctl emergency-flat-all` では必須）|
 | `PAPER_ENTRY_INTERVAL_SECONDS` | × | `5.0` | `--interval` 未指定時の fallback |
 | `PAPER_ENTRY_STALE_AFTER_SECONDS` | × | `60.0` | `--stale-after-seconds` 未指定時の fallback |
 

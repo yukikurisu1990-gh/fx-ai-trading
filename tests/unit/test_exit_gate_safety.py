@@ -7,6 +7,7 @@ and the ``OandaBarFeed`` idle callback that drives it between bars.
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
@@ -117,6 +118,37 @@ class TestCloseOrder:
         assert [r.outcome for r in results] == ["broker_error", "broker_error"]
         assert len(broker.requests) == 2
 
+    @pytest.mark.parametrize(
+        ("broken", "outcome"), [("policy", "policy_error"), ("on_close", "close_unrecorded")]
+    )
+    def test_no_failure_stops_the_other_positions(self, broken: str, outcome: str) -> None:
+        def fail_for_the_first(method: Any, key: str) -> Any:
+            def call(**kwargs: Any) -> Any:
+                if kwargs[key] == "o-USD_JPY":
+                    raise RuntimeError("boom")
+                return method(**kwargs)
+
+            return call
+
+        broker, sm, policy = _Broker(), MagicMock(), ExitPolicyService()
+        sm.open_position_details.return_value = [_position("USD_JPY"), _position("EUR_USD")]
+        if broken == "policy":
+            policy.evaluate = fail_for_the_first(  # type: ignore[method-assign]
+                policy.evaluate, "position_id"
+            )
+        else:
+            sm.on_close.side_effect = fail_for_the_first(lambda **_kw: ("a", "b"), "order_id")
+        results = run_exit_gate(
+            broker=broker,
+            account_id="acc",
+            clock=FixedClock(_MIDDAY),
+            state_manager=sm,
+            exit_policy=policy,
+            quote_feed=lambda _i: 150.0,
+            context=_STOP,
+        )
+        assert [r.outcome for r in results] == [outcome, "closed"]
+
     def test_account_type_mismatch_still_aborts(self) -> None:
         with pytest.raises(AccountTypeMismatchRuntime):
             _run(_Broker(result=AccountTypeMismatchRuntime("drift")), context=_STOP)
@@ -156,6 +188,12 @@ class TestVerifyBrokerPositions:
         assert broker.requests[0].size_units == 300
         assert results[0].outcome == "partial_fill"
         sm.on_close.assert_not_called()
+
+    def test_an_unreadable_size_does_not_prevent_the_close(self) -> None:
+        broker = _Broker(held=[_held(units=math.inf)])
+        results, _ = _run(broker, context=_STOP, verify_broker_positions=True)
+        assert broker.requests[0].size_units == 1000
+        assert results[0].outcome == "closed"
 
 
 class TestSessionClose:
@@ -254,3 +292,21 @@ class TestBarFeedIdle:
 
         feed, _ = self._feed(monkeypatch, _boom)
         assert len(list(feed)) == 1
+
+
+def test_supervisor_verifies_the_brokers_position_when_told_to() -> None:
+    sm = MagicMock()
+    sm.open_position_details.return_value = [_position()]
+    broker = _Broker(held=[])  # the broker's own stop fired first
+    supervisor = Supervisor(clock=FixedClock(_BEFORE_CLOSE))
+    supervisor.attach_exit_gate(
+        broker=broker,
+        account_id="acc",
+        state_manager=sm,
+        exit_policy=ExitPolicyService(),
+        quote_feed=lambda _i: 150.0,
+        session_close_policy=SessionClosePolicy(),
+        verify_broker_positions=True,
+    )
+    assert supervisor.run_exit_gate_tick()[0].outcome == "broker_flat"
+    assert broker.requests == []

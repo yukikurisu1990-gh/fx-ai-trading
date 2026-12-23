@@ -22,6 +22,18 @@ class _EmptyBroker:
         return []
 
 
+@pytest.fixture(autouse=True)
+def logs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep ctl away from the checkout's real logs and entry halt."""
+    from scripts import ctl
+
+    path = tmp_path / "logs"
+    monkeypatch.setattr(ctl, "_LOGS_DIR", path)
+    monkeypatch.setattr(ctl, "_ENTRY_HALT_FILE", path / "entry_halt.json")
+    monkeypatch.setattr(ctl, "_PID_FILE", path / "supervisor.pid")
+    return path
+
+
 @pytest.fixture()
 def notifier_log(tmp_path: Path):
     """Provide a temporary FileNotifier backed by a temp file."""

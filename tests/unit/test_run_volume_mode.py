@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from fx_ai_trading.domain.broker import OrderResult
+from fx_ai_trading.ops import entry_halt
 from scripts.run_volume_mode import (
     Config,
     SessionState,
@@ -21,6 +22,14 @@ from scripts.run_volume_mode import (
 )
 
 JST = ZoneInfo("Asia/Tokyo")
+
+
+@pytest.fixture(autouse=True)
+def halt_file(tmp_path, monkeypatch):
+    """Keep every test away from the checkout's real halt file."""
+    path = tmp_path / "entry_halt.json"
+    monkeypatch.setattr("scripts.run_volume_mode.ENTRY_HALT_FILE", path)
+    return path
 
 
 def _cfg(**overrides):
@@ -320,6 +329,13 @@ class TestGate:
         runner, _ = _runner_at_jst(18)
         assert self._at_hour(runner, 18) is None
 
+    def test_operator_halt(self, halt_file):
+        runner, _ = _runner_at_jst(18)
+        entry_halt.engage(halt_file, reason="flat", occurred_at=datetime(2026, 6, 10, tzinfo=UTC))
+        assert self._at_hour(runner, 18) == "entry_halt"
+        entry_halt.release(halt_file)
+        assert self._at_hour(runner, 18) is None
+
     def test_halt_reason_short_circuits(self):
         runner, _ = _runner_at_jst(18)
         runner.state.halt_reason = "close_failed"
@@ -410,6 +426,13 @@ class TestRunCycle:
         assert broker.requests[0].sl == pytest.approx(stop)
         assert broker.closes == [("USD_JPY", side)]
         assert runner.state.daily_trades == 1
+
+    def test_halt_set_after_the_gate_still_stops_the_order(self, halt_file):
+        entry_halt.engage(halt_file, reason="flat", occurred_at=datetime(2026, 6, 10, tzinfo=UTC))
+        broker = _CycleBroker()
+        _, log = self._run(broker)
+        assert broker.requests == []
+        assert ("cycle.skipped", {"reason": "entry_halt"}) in log.events
 
     def test_no_quote_no_entry(self):
         broker = _CycleBroker()

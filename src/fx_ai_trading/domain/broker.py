@@ -46,6 +46,7 @@ class OrderResult:
 
     status: 'filled' | 'pending' | 'rejected' | 'cancelled' (or an
     adapter-specific failure value).  Only 'filled' means units changed hands.
+    filled_at: the broker's own fill time (UTC), when it reports one.
     """
 
     client_order_id: str
@@ -54,6 +55,7 @@ class OrderResult:
     filled_units: int
     fill_price: float | None = None
     message: str | None = None
+    filled_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -67,11 +69,16 @@ class CancelResult:
 
 @dataclass(frozen=True)
 class BrokerPosition:
-    """A position as reported by the broker."""
+    """A position as reported by the broker.
+
+    units is > 0 for anything held: fractional when the broker says so, and
+    ``math.inf`` when the broker reports a position whose size cannot be read,
+    so that it is never mistaken for flat.
+    """
 
     instrument: str
     side: str
-    units: int
+    units: int | float
     avg_price: float
     unrealized_pl: float
 
@@ -155,6 +162,13 @@ class Broker(ABC):
         not find out" must not be read as "was not placed".
         """
         raise NotImplementedError(f"{type(self).__name__} cannot look up orders by client ID")
+
+    def find_close_price(self, client_order_id: str) -> float | None:
+        """Average price at which the trade opened by this order was closed.
+
+        None means the broker cannot say; a failed lookup raises.
+        """
+        return None
 
     # ------------------------------------------------------------------
     # Protected contract method (Decision 2.6.1-1)

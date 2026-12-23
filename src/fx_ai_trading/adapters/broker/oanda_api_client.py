@@ -96,6 +96,13 @@ class OandaAPIClient:
     # Position endpoints
     # ------------------------------------------------------------------
 
+    def get_trade(self, account_id: str, trade_id: str) -> dict[str, Any]:
+        """Return the trade record, including its close price once closed."""
+        from oandapyV20.endpoints import trades
+
+        response = self._api.request(trades.TradeDetails(accountID=account_id, tradeID=trade_id))
+        return dict(response.get("trade", {}))
+
     def list_open_positions(self, account_id: str) -> list[dict[str, Any]]:
         from oandapyV20.endpoints import positions
 

@@ -20,6 +20,8 @@ Safety contract
   process does not leave an unprotected position.
 - After a failed open the order and the actual position are checked before
   anything else is sent; an unclear state halts the runner.
+- ``ctl emergency-flat-all`` halts entries until ``ctl
+  resume-from-safe-stop``; run ctl from the same checkout.
 - SIGTERM / SIGINT triggers an immediate flatten-then-halt sequence.
   The process refuses to exit while a USD/JPY position is open.
 - A file lock at ``logs/volume_mode.lock`` prevents two simultaneous
@@ -53,9 +55,12 @@ from fx_ai_trading.adapters.broker.oanda import OandaBroker
 from fx_ai_trading.adapters.broker.oanda_api_client import OandaAPIClient
 from fx_ai_trading.adapters.price_feed.oanda_quote_feed import OandaQuoteFeed
 from fx_ai_trading.domain.broker import OrderRequest
+from fx_ai_trading.ops import entry_halt
 
 LOG_FILE = Path("logs/volume_mode.jsonl")
 LOCK_FILE = Path("logs/volume_mode.lock")
+# Set by `ctl emergency-flat-all`; no entry is sent while it exists.
+ENTRY_HALT_FILE = Path(__file__).resolve().parents[1] / "logs" / entry_halt.FILE_NAME
 JST = ZoneInfo("Asia/Tokyo")
 
 
@@ -322,6 +327,8 @@ class VolumeRunner:
         """Return None to proceed, or a reason string to skip."""
         if self.state.halt_reason:
             return self.state.halt_reason
+        if entry_halt.active(ENTRY_HALT_FILE) is not None:
+            return "entry_halt"
         now_jst = datetime.now(JST)
         if not _within_hours(now_jst, self.cfg):
             return "outside_hours"
@@ -407,6 +414,10 @@ class VolumeRunner:
             self.log.emit(
                 "cycle.error", phase="open_quote", error=str(exc), error_type=type(exc).__name__
             )
+            return
+        # Checked again here: the gate's quote requests take time.
+        if entry_halt.active(ENTRY_HALT_FILE) is not None:
+            self.log.emit("cycle.skipped", reason="entry_halt")
             return
         open_cid = _new_client_id("vol")
         try:

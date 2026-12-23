@@ -1,14 +1,19 @@
 """Unit tests: safety of ``scripts/run_paper_decision_loop.py`` with a real broker.
 
 Covers orders whose reply was lost, the JPY daily loss brake, JPY sizing, the
-entry block, and the exit pass that also runs on a timer between bars.
+entry block and halt, broker-side closes, and the exit pass that also runs on a
+timer between bars.  Failures are injected at each write to check that a fill is
+never lost and that no single failure stops the exits.
 Everything runs on SQLite and fakes; nothing connects anywhere.
 """
 
 from __future__ import annotations
 
+import math
 from collections import deque
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -21,6 +26,7 @@ from fx_ai_trading.common.clock import FixedClock
 from fx_ai_trading.common.exceptions import AccountTypeMismatchRuntime
 from fx_ai_trading.config.common_keys_context import CommonKeysContext
 from fx_ai_trading.domain.broker import BrokerPosition, OrderRequest, OrderResult
+from fx_ai_trading.ops import entry_halt
 from fx_ai_trading.repositories.orders import OrdersRepository
 from fx_ai_trading.services.exit_policy import ExitPolicyService
 from fx_ai_trading.services.session_close import SessionClosePolicy
@@ -70,14 +76,17 @@ class _Clock:
 
 
 class _Broker:
-    """Broker double.  *reply* and *found* are a value or an exception to raise."""
+    """Broker double.  Each reply is a value or an exception to raise."""
 
     account_type = "demo"
 
-    def __init__(self, *, reply: Any = None, found: Any = None, held: Any = ()) -> None:
+    def __init__(
+        self, *, reply: Any = None, found: Any = None, held: Any = (), close_price: Any = None
+    ) -> None:
         self.reply = reply
         self.found = found
         self.held = held
+        self.close_price = close_price
         self.requests: list[OrderRequest] = []
 
     @staticmethod
@@ -95,6 +104,36 @@ class _Broker:
 
     def get_positions(self, _account_id: str) -> list[BrokerPosition]:
         return list(self._answer(self.held))
+
+    def find_close_price(self, _client_order_id: str) -> float | None:
+        return self._answer(self.close_price)
+
+
+class _Account(_Broker):
+    """Broker double that fills every order and keeps the resulting positions."""
+
+    def __init__(self, held: Any = ()) -> None:
+        super().__init__(held=list(held))
+        self.fills: dict[str, OrderResult] = {}
+
+    def place_order(self, request: OrderRequest) -> OrderResult:
+        self.requests.append(request)
+        price = _PRICES[request.instrument]
+        if request.reduce_only:
+            self.held = [p for p in self.held if p.instrument != request.instrument]
+        else:
+            self.held.append(
+                BrokerPosition(request.instrument, request.side, request.size_units, price, 0.0)
+            )
+        fill = OrderResult(request.client_order_id, "bk", "filled", request.size_units, price)
+        self.fills[request.client_order_id] = fill
+        return fill
+
+    def find_order(self, client_order_id: str) -> OrderResult | None:
+        return self.fills.get(client_order_id)
+
+    def entries(self) -> list[OrderRequest]:
+        return [r for r in self.requests if not r.reduce_only]
 
 
 def _result(status: str, units: int = 1000, price: float | None = 1.10) -> OrderResult:
@@ -139,8 +178,13 @@ class _World:
             **self.services(),
         )
 
-    def resolve(self, broker: _Broker) -> None:
-        loop._resolve_unknown_orders(broker=broker, **self.services())
+    def resolve(self, broker: _Broker) -> bool:
+        return loop._resolve_unknown_orders(broker=broker, **self.services())
+
+    def restart(self) -> None:
+        self.unresolved = loop._load_unresolved_orders(
+            orders_repo=self.orders, account_id=_ACCOUNT, clock=self.clock
+        )
 
     def exit_pass(self, broker: _Broker | None = None, price_of=_PRICES.get, **kwargs: Any) -> bool:
         return loop._run_exit_pass(
@@ -156,11 +200,13 @@ class _World:
             **self.services(),
         )
 
-    def add_order(self, order_id: str, status: str, account: str = _ACCOUNT) -> None:
+    def add_order(
+        self, order_id: str, status: str, account: str = _ACCOUNT, instrument: str = "EUR_USD"
+    ) -> None:
         self.orders.create_order(
             order_id=order_id,
             account_id=account,
-            instrument="EUR_USD",
+            instrument=instrument,
             account_type="demo",
             order_type="market",
             direction="buy",
@@ -173,9 +219,11 @@ class _World:
         if status not in ("PENDING", "SUBMITTED"):
             self.orders.update_status(order_id, status, _CONTEXT)
 
-    def add_position(self, order_id: str = "p1") -> None:
-        self.add_order(order_id, "FILLED")
-        self.state.on_fill(order_id=order_id, instrument="EUR_USD", units=1000, avg_price=1.10)
+    def add_position(self, order_id: str = "p1", instrument: str = "EUR_USD") -> None:
+        self.add_order(order_id, "FILLED", instrument=instrument)
+        self.state.on_fill(
+            order_id=order_id, instrument=instrument, units=1000, avg_price=_PRICES[instrument]
+        )
 
     def add_close(
         self,
@@ -213,10 +261,59 @@ class _World:
                 conn.execute(text("SELECT primary_reason_code FROM close_events")).scalars()
             )
 
+    def closes(self) -> list[tuple[str, float]]:
+        with self.engine.connect() as conn:
+            rows = conn.execute(text("SELECT primary_reason_code, pnl_realized FROM close_events"))
+            return [(row[0], row[1]) for row in rows]
+
+    def opened(self) -> list[str]:
+        """Order IDs of every opening row, so that a duplicate shows."""
+        with self.engine.connect() as conn:
+            return list(
+                conn.execute(
+                    text("SELECT order_id FROM positions WHERE event_type IN ('open', 'add')")
+                ).scalars()
+            )
+
+
+@pytest.fixture(autouse=True)
+def halt_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep every test away from the checkout's real halt file."""
+    path = tmp_path / "logs" / "entry_halt.json"
+    monkeypatch.setattr(loop, "_ENTRY_HALT_PATH", path)
+    return path
+
 
 @pytest.fixture()
 def world() -> _World:
     return _World()
+
+
+class _FailsOnce:
+    """Wrap a bound method: the first matching call raises, later ones go through."""
+
+    def __init__(self, method: Any, *, status: str | None = None, after: bool = False) -> None:
+        self.method = method
+        self.status = status
+        self.after = after
+        self.failed = False
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self.failed or (self.status is not None and self.status not in args):
+            return self.method(*args, **kwargs)
+        self.failed = True
+        if self.after:  # committed, but the caller never learns of it
+            self.method(*args, **kwargs)
+        raise RuntimeError("DB down")
+
+
+def _fail_write(world: _World, write: str, after: bool) -> None:
+    if write == "position":
+        world.state.on_fill = _FailsOnce(world.state.on_fill, after=after)
+    else:
+        world.orders.update_status = _FailsOnce(
+            world.orders.update_status, status="FILLED", after=after
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +408,82 @@ class TestResolveUnknownOrders:
         assert set(world.unresolved) == {"sent"}
         assert world.statuses()["sent"] == "SUBMITTED"
 
+    def test_the_brokers_fill_time_is_kept(self, world: _World) -> None:
+        # Filled before NY 17:00 and adopted after it: still yesterday's trade.
+        world.clock.at = datetime(2026, 6, 10, 22, 0, tzinfo=UTC)  # 18:00 EDT
+        filled = replace(_result("filled"), filled_at=datetime(2026, 6, 10, 20, 50, tzinfo=UTC))
+        broker = _Broker(found=filled, held=[_held()], reply=_result("filled"))
+        world.exit_pass(broker, session_policy=SessionClosePolicy())
+        assert world.close_reasons() == ["close.session_close"]
+
+    def test_one_failure_does_not_hold_up_the_others(self, world: _World) -> None:
+        world.add_order("bad", "SUBMITTED")
+        world.restart()
+        broker = _Broker()
+        broker.find_order = lambda cid: (  # type: ignore[method-assign]
+            _Broker._answer(ConnectionError("down")) if cid == "c-bad" else _result("filled")
+        )
+        assert world.resolve(broker) is False
+        assert set(world.unresolved) == {"bad"}
+        assert world.opened() == ["sent"]
+
+
+@pytest.mark.parametrize("after", [False, True], ids=["not-written", "written"])
+@pytest.mark.parametrize("write", ["position", "FILLED"])
+class TestFillThatCouldNotBeRecorded:
+    def test_is_recorded_once_on_the_next_pass(
+        self, world: _World, write: str, after: bool
+    ) -> None:
+        _fail_write(world, write, after)
+        broker = _Account()
+        assert world.open_live(broker) is None
+        assert [inst for inst, _ in world.unresolved.values()] == ["EUR_USD"]
+        assert world.exit_pass(broker) is True
+        self._assert_recorded(world, broker)
+
+    def test_is_recorded_once_after_a_restart(self, world: _World, write: str, after: bool) -> None:
+        _fail_write(world, write, after)
+        broker = _Account()
+        world.open_live(broker)
+        world.restart()
+        assert world.exit_pass(broker) is True
+        self._assert_recorded(world, broker)
+
+    @staticmethod
+    def _assert_recorded(world: _World, broker: _Account) -> None:
+        (order_id,) = world.opened()
+        assert world.unresolved == {}
+        assert world.only_status() == "FILLED"
+        assert [p.order_id for p in world.state.open_position_details()] == [order_id]
+        assert len(broker.requests) == 1
+
+
+class TestFilledOrderWithoutAPosition:
+    def test_startup_adopts_it(self, world: _World) -> None:
+        world.add_order("lost", "FILLED")
+        world.add_order("other", "FILLED", account="acc-2")
+        world.restart()
+        assert set(world.unresolved) == {"lost"}
+        world.resolve(_Broker(found=_result("filled")))
+        assert world.opened() == ["lost"]
+
+    def test_a_closed_position_is_not_reopened(self, world: _World) -> None:
+        world.add_position()
+        world.state.on_close(
+            order_id="p1", instrument="EUR_USD", reasons=[], primary_reason_code="tp"
+        )
+        world.restart()
+        assert world.unresolved == {}
+
+    @pytest.mark.parametrize("found", [None, _result("cancelled", 0, None)])
+    def test_the_broker_decides_when_it_disagrees(self, world: _World, found: Any) -> None:
+        world.add_order("lost", "FILLED")
+        world.restart()
+        world.clock.at += timedelta(seconds=60)
+        assert world.resolve(_Broker(found=found)) is True
+        assert world.unresolved == {}
+        assert world.opened() == []
+
 
 def test_http_requests_have_a_timeout() -> None:
     # Without one a hung request never raises and the lookup never happens.
@@ -365,6 +538,19 @@ class TestDailyLossBrake:
         world.add_close(-1.0, instrument="EUR_USD")
         assert self._check(world, price_of=lambda _i: None) == "unknown"
 
+    @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+    def test_a_number_that_is_not_finite_is_unknown(self, world: _World, value: float) -> None:
+        # Not "engaged" either: one unreadable reply must not sell everything.
+        assert self._check(world, open_pnl=value) == "unknown"
+        assert self._check(world, open_pnl=0.0) == "ok"
+        world.add_close(-1.0, instrument="EUR_USD")
+        assert self._check(world, price_of=lambda _i: value) == "unknown"
+
+    @pytest.mark.parametrize("balance", [math.nan, math.inf])
+    def test_a_threshold_that_is_not_finite_is_refused(self, balance: float) -> None:
+        with pytest.raises(ValueError, match="threshold"):
+            loop._DailyDrawdownBrake(balance, 3.0)
+
     def test_close_without_pnl_is_unknown(self, world: _World) -> None:
         world.add_close(None)
         assert self._check(world) == "unknown"
@@ -412,15 +598,42 @@ class TestExitPass:
 
     def test_unreadable_broker_blocks_entries_without_sending(self, world: _World) -> None:
         world.add_position()
-        broker = _Broker(held=ConnectionError("down"))
-        # The reconcile step cannot run either; run() turns that into "blocked".
-        try:
-            permitted = world.exit_pass(broker)
-        except ConnectionError:
-            permitted = False
-        assert permitted is False
+        world.clock.at += timedelta(days=1)  # past the time stop
+        broker = _Broker(held=ConnectionError("down"), reply=_result("filled"))
+        assert world.exit_pass(broker) is False
         assert broker.requests == []
         assert len(world.state.open_position_details()) == 1
+
+    @pytest.mark.parametrize(
+        "step",
+        [
+            "_resolve_unknown_orders",
+            "_reconcile_broker_closes",
+            "_DailyDrawdownBrake.check",
+            "_open_pnl_jpy",
+        ],
+    )
+    def test_a_failing_step_blocks_entries_but_not_exits(self, world: _World, step: str) -> None:
+        world.add_position()
+        world.clock.at += timedelta(days=1)  # past the time stop
+        broker = None if step == "_open_pnl_jpy" else _Account([_held()])
+        with patch(f"{loop.__name__}.{step}", side_effect=RuntimeError("boom")):
+            assert world.exit_pass(broker) is False
+        assert world.state.open_position_details() == []
+
+    def test_an_unrecorded_close_blocks_entries_and_is_booked_next_time(
+        self, world: _World
+    ) -> None:
+        world.add_position()
+        world.clock.at += timedelta(days=1)
+        world.state.on_close = _FailsOnce(world.state.on_close)
+        broker = _Account([_held()])
+        assert world.exit_pass(broker) is False
+        assert len(world.state.open_position_details()) == 1
+        broker.close_price = 1.09
+        assert world.exit_pass(broker) is True
+        assert world.closes() == [("closed_by_broker", pytest.approx(-10.0))]
+        assert len(broker.requests) == 1
 
     def test_nothing_is_sent_while_the_market_is_closed(self) -> None:
         world = _World(datetime(2026, 6, 13, 12, 0, tzinfo=UTC))  # Saturday
@@ -462,6 +675,49 @@ class TestExitPass:
         world.add_position()
         world.exit_pass(_Broker(held=[]), price_of=lambda _i: None)
         assert world.close_reasons() == []
+
+    @pytest.mark.parametrize(
+        ("actual", "price", "reason", "booked"),
+        [
+            # The broker's own price is used as it is, slippage included.
+            (1.11, 1.10, "tp_hit_broker", 1.11),
+            (1.085, 1.10, "sl_hit_broker", 1.085),
+            (1.095, 1.10, "closed_by_broker", 1.095),
+            # Without it: never better than what may have happened.
+            (None, 1.12, "tp_hit_broker", 1.11),
+            (None, 1.10, "closed_by_broker", 1.09),
+            (None, 1.08, "sl_hit_broker", 1.08),
+        ],
+    )
+    def test_price_of_a_broker_side_close(
+        self, world: _World, actual: float | None, price: float, reason: str, booked: float
+    ) -> None:
+        world.add_position()
+        world.tpsl["p1"] = (1.11, 1.09)
+        broker = _Broker(held=[], close_price=actual)
+        world.exit_pass(broker, price_of={**_PRICES, "EUR_USD": price}.get)
+        assert world.closes() == [(reason, pytest.approx((booked - 1.10) * 1000))]
+        assert world.tpsl == {}
+        with world.engine.connect() as conn:
+            detail = conn.execute(text("SELECT reasons FROM close_events")).scalar_one()
+        assert ("estimated" in detail) is (actual is None)
+
+    def test_one_unreadable_moment_blocks_this_pass(self, world: _World) -> None:
+        world.add_position()
+        broker = _Broker(held=[_held()])
+        broker.get_positions = _FailsOnce(broker.get_positions)  # type: ignore[method-assign]
+        assert world.exit_pass(broker) is False
+        assert world.exit_pass(broker) is True
+
+    def test_a_failed_close_price_lookup_is_retried_and_blocks(self, world: _World) -> None:
+        world.add_position()
+        world.add_position("p2", "USD_JPY")
+        broker = _Broker(held=[])
+        broker.find_close_price = lambda cid: (  # type: ignore[method-assign]
+            _Broker._answer(ConnectionError("down")) if cid == "c-p1" else 150.0
+        )
+        assert world.exit_pass(broker) is False
+        assert [p.order_id for p in world.state.open_position_details()] == ["p1"]
 
     def test_unknown_order_is_settled_by_the_timer(self, world: _World) -> None:
         world.add_order("sent", "SUBMITTED")
@@ -562,13 +818,21 @@ class TestArguments:
 
 
 class TestRunWiring:
-    def _run(self, world: _World, broker: _Broker, feed: Any) -> None:
+    def _run(
+        self,
+        world: _World,
+        broker: _Broker,
+        feed: Any,
+        *,
+        pairs: tuple[str, ...] = ("--instrument", "EUR_USD"),
+        **overrides: Any,
+    ) -> None:
         """Run the live-execution loop over *feed*, a generator function of on_idle."""
         with world.engine.begin() as conn:
             conn.execute(
                 text(
-                    "CREATE TABLE accounts (account_id TEXT PRIMARY KEY, broker_id TEXT,"
-                    " account_type TEXT, base_currency TEXT)"
+                    "CREATE TABLE IF NOT EXISTS accounts (account_id TEXT PRIMARY KEY,"
+                    " broker_id TEXT, account_type TEXT, base_currency TEXT)"
                 )
             )
         features = MagicMock()
@@ -597,10 +861,10 @@ class TestRunWiring:
             "OandaBarFeed": lambda *_a, on_idle, **_kw: feed(on_idle),
             "run_strategy_cycle": MagicMock(),
             "run_meta_cycle": lambda *_a, **_kw: signal,
+            **overrides,
         }
         args = loop._parse_args(
-            ["--account-id", _ACCOUNT, "--instrument", "EUR_USD"]
-            + ["--live-execution", "--use-ta-strategies"]
+            ["--account-id", _ACCOUNT, *pairs, "--live-execution", "--use-ta-strategies"]
         )
         with (
             patch.multiple(loop, **replaced),
@@ -647,6 +911,16 @@ class TestRunWiring:
         assert request.reduce_only is False
         assert 0 < request.size_units <= 300_000 * 0.5 * 25 / (1.10 * 150.0)
 
+    def test_an_order_without_an_answer_is_not_sent_again(self, world: _World) -> None:
+        broker = _Broker(reply=TimeoutError("lost"), found=None)
+
+        def feed(_on_idle: Any) -> Any:
+            for _ in range(2):
+                yield SimpleNamespace(close=1.10, time_utc=_MIDDAY)
+
+        self._run(world, broker, feed)
+        assert len(broker.requests) == 1
+
     def test_order_left_unknown_by_an_earlier_run_blocks_its_pair(self, world: _World) -> None:
         world.add_order("sent", "SUBMITTED")
         broker = _Broker(reply=_result("filled"), found=ConnectionError("down"))
@@ -656,5 +930,118 @@ class TestRunWiring:
     def test_engaged_brake_blocks_the_entry(self, world: _World) -> None:
         world.add_close(-9_001.0)
         broker = _Broker(reply=_result("filled"))
+        self._run(world, broker, self._one_bar)
+        assert broker.requests == []
+
+    @staticmethod
+    def _bar_then_session_end(world: _World) -> Any:
+        """One bar, one timer pass, then the timer pass at 16:45 EDT."""
+
+        def feed(on_idle: Any) -> Any:
+            yield SimpleNamespace(close=1.10, time_utc=_MIDDAY)
+            on_idle()
+            world.clock.at = datetime(2026, 6, 10, 20, 45, tzinfo=UTC)
+            on_idle()
+
+        return feed
+
+    @pytest.mark.parametrize("restart", [False, True], ids=["same-run", "restart"])
+    @pytest.mark.parametrize("after", [False, True], ids=["not-written", "written"])
+    @pytest.mark.parametrize(
+        ("target", "method", "status"),
+        [
+            (StateManager, "on_fill", None),
+            (OrdersRepository, "update_status", "FILLED"),
+        ],
+    )
+    def test_fill_survives_a_failed_write(
+        self,
+        world: _World,
+        target: Any,
+        method: str,
+        status: str | None,
+        after: bool,
+        restart: bool,
+    ) -> None:
+        world.add_position("other", "USD_JPY")
+        broker = _Account([BrokerPosition("USD_JPY", "long", 1000, 150.0, 0.0)])
+        failing = _FailsOnce(getattr(target, method), status=status, after=after)
+        with patch.object(target, method, lambda *a, **kw: failing(*a, **kw)):
+            if restart:
+                self._run(world, broker, self._one_bar)
+            else:
+                self._run(world, broker, self._bar_then_session_end(world))
+        assert failing.failed
+        assert len(broker.entries()) == 1
+        if restart:
+            assert len(broker.held) == 2
+
+            def session_end(on_idle: Any) -> Any:
+                on_idle()
+                world.clock.at = datetime(2026, 6, 10, 20, 45, tzinfo=UTC)
+                on_idle()
+                yield from ()
+
+            self._run(world, broker, session_end)
+        assert broker.held == []
+        assert world.state.open_position_details() == []
+        assert len(world.opened()) == 2
+        assert set(world.statuses().values()) == {"FILLED"}
+        assert world.close_reasons() == ["close.session_close"] * 2
+
+    @pytest.mark.parametrize(
+        "broken",
+        ["_live_entry_block_reason", "_compute_position_size", "_open_live_position"],
+    )
+    def test_a_failing_entry_does_not_end_the_loop(self, world: _World, broken: str) -> None:
+        world.add_position("other", "USD_JPY")
+        broker = _Account([BrokerPosition("USD_JPY", "long", 1000, 150.0, 0.0)])
+        self._run(
+            world,
+            broker,
+            self._bar_then_session_end(world),
+            **{broken: MagicMock(side_effect=RuntimeError("boom"))},
+        )
+        assert broker.held == []
+
+    def test_a_failing_instrument_list_does_not_end_the_loop(self, world: _World) -> None:
+        registry = MagicMock()
+        registry.list_active.side_effect = [["EUR_USD"], ConnectionError("down")]
+        broker = _Account()
+        self._run(
+            world,
+            broker,
+            self._bar_then_session_end(world),
+            pairs=(),
+            OandaInstrumentRegistry=lambda *_a: registry,
+        )
+        assert registry.list_active.call_count == 2
+        assert len(broker.entries()) == 1
+        assert broker.held == []
+
+    def test_a_failing_exit_pass_blocks_entries_and_does_not_end_the_loop(
+        self, world: _World
+    ) -> None:
+        broker = _Account()
+        gate = MagicMock(side_effect=RuntimeError("boom"))
+        self._run(world, broker, self._bar_then_session_end(world), run_exit_gate=gate)
+        assert gate.call_count == 3
+        assert broker.requests == []
+
+    def test_halt_stops_entries_but_not_exits(self, world: _World, halt_file: Path) -> None:
+        entry_halt.engage(halt_file, reason="test", occurred_at=_MIDDAY)
+        world.add_position("other", "USD_JPY")
+        broker = _Account([BrokerPosition("USD_JPY", "long", 1000, 150.0, 0.0)])
+        self._run(world, broker, self._bar_then_session_end(world))
+        assert broker.entries() == []
+        assert broker.held == []
+        entry_halt.release(halt_file)
+        world.clock.at = _MIDDAY
+        self._run(world, broker, self._one_bar)
+        assert len(broker.entries()) == 1
+
+    def test_unreadable_halt_stops_entries(self, world: _World, halt_file: Path) -> None:
+        halt_file.mkdir(parents=True)
+        broker = _Account()
         self._run(world, broker, self._one_bar)
         assert broker.requests == []

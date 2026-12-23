@@ -7,6 +7,8 @@ the client-ID lookup used when a submission's outcome is unknown.
 
 from __future__ import annotations
 
+import math
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -112,6 +114,94 @@ class TestFindOrder:
         broker, _ = _broker({"order": {"id": "7", "state": "???"}})
         with pytest.raises(RuntimeError):
             broker.find_order("CID1")
+
+
+class TestOddReplies:
+    """One reply that is not what we expect must not hide or lose a position."""
+
+    @staticmethod
+    def _positions(*units: Any) -> dict[str, Any]:
+        names = ("EUR_USD", "USD_JPY", "GBP_USD")
+        return {
+            "positions": [
+                {
+                    "instrument": name,
+                    "long": {"units": value, "averagePrice": "1.1", "unrealizedPL": "-5"},
+                    "short": {"units": "0"},
+                }
+                for name, value in zip(names, units, strict=False)
+            ]
+        }
+
+    def test_fractional_and_unreadable_sizes_are_still_reported(self) -> None:
+        broker, _ = _broker(self._positions("1000.0", "0.5", "many"))
+        held = {p.instrument: p.units for p in broker.get_positions("acc")}
+        assert held == {"EUR_USD": 1000, "USD_JPY": 0.5, "GBP_USD": math.inf}
+
+    @pytest.mark.parametrize("value", ["nan", "inf", ""])
+    def test_a_size_that_is_not_a_number_is_not_flat(self, value: str) -> None:
+        broker, _ = _broker(self._positions(value))
+        assert [p.units for p in broker.get_positions("acc")] == [math.inf]
+
+    def test_unreadable_pnl_is_nan(self) -> None:
+        reply = self._positions("1000")
+        del reply["positions"][0]["long"]["unrealizedPL"]
+        broker, _ = _broker(reply)
+        assert math.isnan(broker.get_positions("acc")[0].unrealized_pl)
+
+    @pytest.mark.parametrize(("size", "sent"), [(1000, "-1000"), (0.5, "-0.5")])
+    def test_a_fractional_size_can_be_closed(self, size: float, sent: str) -> None:
+        broker, api = _broker(_FILL)
+        broker.place_order(_request(side="short", size_units=size, reduce_only=True))
+        assert _sent_order(api)["units"] == sent
+
+
+class TestFillTime:
+    @pytest.mark.parametrize(
+        ("time", "expected"),
+        [
+            ("2026-06-10T20:50:00.123456789Z", datetime(2026, 6, 10, 20, 50, 0, 123456, UTC)),
+            ("2026-06-10T20:50:00", None),  # no zone: not guessed
+            ("yesterday", None),
+            (None, None),
+        ],
+    )
+    def test_found_order(self, time: Any, expected: datetime | None) -> None:
+        broker, _ = _broker(
+            {"order": {"id": "7", "state": "FILLED", "fillingTransactionID": "8"}},
+            {"transaction": {"id": "8", "units": "900", "price": "150.25", "time": time}},
+        )
+        result = broker.find_order("CID1")
+        assert result is not None and result.filled_at == expected
+
+
+class TestFindClosePrice:
+    _ORDER = {"order": {"id": "7", "state": "FILLED", "tradeOpenedID": "9"}}
+
+    def test_closed_trade(self) -> None:
+        broker, api = _broker(
+            self._ORDER, {"trade": {"id": "9", "state": "CLOSED", "averageClosePrice": "149.5"}}
+        )
+        assert broker.find_close_price("CID1") == 149.5
+        assert "trades/9" in str(api.request.call_args_list[1].args[0])
+
+    @pytest.mark.parametrize(
+        "replies",
+        [
+            [{"order": {"id": "7", "state": "FILLED"}}],  # it opened no trade
+            [_ORDER, {"trade": {"id": "9", "state": "OPEN", "averageClosePrice": "149.5"}}],
+            [_ORDER, {"trade": {"id": "9", "state": "CLOSED"}}],
+            [V20Error(404, '{"errorMessage": "not found"}')],
+        ],
+    )
+    def test_unknown_is_none(self, replies: list[Any]) -> None:
+        broker, _ = _broker(*replies)
+        assert broker.find_close_price("CID1") is None
+
+    def test_other_errors_raise(self) -> None:
+        broker, _ = _broker(V20Error(503, '{"errorMessage": "unavailable"}'))
+        with pytest.raises(V20Error):
+            broker.find_close_price("CID1")
 
 
 class TestPaperReduceOnly:

@@ -33,7 +33,9 @@ Usage:
 
 from __future__ import annotations
 
-from datetime import datetime
+import logging
+import math
+from datetime import UTC, datetime
 from typing import Any
 
 from oandapyV20.exceptions import V20Error
@@ -50,6 +52,8 @@ from fx_ai_trading.domain.broker import (
     OrderResult,
 )
 
+_log = logging.getLogger(__name__)
+
 _SIDE_TO_UNITS_SIGN = {"long": 1, "short": -1}
 
 # 6.18: the API environment determines which kind of account is reached.
@@ -63,6 +67,32 @@ def format_price(instrument: str, price: float) -> str:
     attached TP/SL carries more decimals than the instrument allows.
     """
     return f"{price:.{3 if instrument.endswith('_JPY') else 5}f}"
+
+
+def _parse_units(raw: Any) -> int | float:
+    """OANDA sends units as decimal strings; ValueError when unreadable."""
+    try:
+        value = float(raw)
+    except TypeError as exc:
+        raise ValueError(f"unreadable units {raw!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"unreadable units {raw!r}")
+    return int(value) if value.is_integer() else value
+
+
+def _parse_time(raw: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return None if parsed.utcoffset() is None else parsed.astimezone(UTC)
+
+
+def _float_or_nan(raw: Any) -> float:
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return math.nan
 
 
 class OandaBroker(BrokerBase):
@@ -195,8 +225,9 @@ class OandaBroker(BrokerBase):
                 client_order_id=client_order_id,
                 broker_order_id=broker_order_id,
                 status="filled",
-                filled_units=abs(int(float(fill_tx["units"]))),
+                filled_units=abs(_parse_units(fill_tx["units"])),
                 fill_price=float(fill_tx["price"]),
+                filled_at=_parse_time(fill_tx.get("time")),
             )
         status = {"CANCELLED": "cancelled", "PENDING": "pending", "TRIGGERED": "pending"}.get(state)
         if status is None:
@@ -208,6 +239,23 @@ class OandaBroker(BrokerBase):
             filled_units=0,
         )
 
+    def find_close_price(self, client_order_id: str) -> float | None:
+        """Average close price of the trade the order opened; None if unknown."""
+        try:
+            order = self._api_client.get_order_by_client_id(self._account_id, client_order_id)
+            trade_id = order.get("tradeOpenedID")
+            if trade_id is None:
+                return None
+            trade = self._api_client.get_trade(self._account_id, str(trade_id))
+        except V20Error as exc:
+            if exc.code == 404:
+                return None
+            raise
+        price = trade.get("averageClosePrice")
+        if trade.get("state") != "CLOSED" or price is None:
+            return None
+        return float(price)
+
     def get_positions(self, account_id: str) -> list[BrokerPosition]:
         raw = self._api_client.list_open_positions(account_id)
         result: list[BrokerPosition] = []
@@ -216,15 +264,22 @@ class OandaBroker(BrokerBase):
             for side_key, side_label in (("long", "long"), ("short", "short")):
                 side_payload = entry.get(side_key) or {}
                 units_str = side_payload.get("units")
-                if units_str is None or int(units_str) == 0:
+                if units_str is None:
+                    continue
+                try:
+                    units = abs(_parse_units(units_str))
+                except ValueError:
+                    _log.error("OANDA %s %s: unreadable units %r", instrument, side_key, units_str)
+                    units = math.inf
+                if units == 0:
                     continue
                 result.append(
                     BrokerPosition(
                         instrument=instrument,
                         side=side_label,
-                        units=abs(int(units_str)),
-                        avg_price=float(side_payload.get("averagePrice", 0.0)),
-                        unrealized_pl=float(side_payload.get("unrealizedPL", 0.0)),
+                        units=units,
+                        avg_price=_float_or_nan(side_payload.get("averagePrice")),
+                        unrealized_pl=_float_or_nan(side_payload.get("unrealizedPL")),
                     )
                 )
         return result
@@ -233,7 +288,7 @@ class OandaBroker(BrokerBase):
         raw = self._api_client.list_pending_orders(account_id)
         result: list[BrokerOrder] = []
         for entry in raw:
-            units = int(entry.get("units", 0))
+            units = _parse_units(entry.get("units", 0))
             side = "long" if units >= 0 else "short"
             result.append(
                 BrokerOrder(
@@ -301,9 +356,10 @@ class OandaBroker(BrokerBase):
                 client_order_id=client_order_id,
                 broker_order_id=str(fill_tx.get("orderID") or create_tx.get("id", "")),
                 status="filled",
-                filled_units=abs(int(fill_tx.get("units", 0))),
+                filled_units=abs(_parse_units(fill_tx.get("units", 0))),
                 fill_price=float(price_raw) if price_raw is not None else None,
                 message=None,
+                filled_at=_parse_time(fill_tx.get("time")),
             )
 
         # A FOK order OANDA accepted and then cancelled (no liquidity, market
@@ -333,7 +389,7 @@ class OandaBroker(BrokerBase):
         occurred_at = datetime.fromisoformat(time_str.replace("Z", "+00:00"))
 
         units_raw = entry.get("units")
-        units = int(units_raw) if units_raw is not None else None
+        units = _parse_units(units_raw) if units_raw is not None else None
         price_raw = entry.get("price")
         price = float(price_raw) if price_raw is not None else None
 

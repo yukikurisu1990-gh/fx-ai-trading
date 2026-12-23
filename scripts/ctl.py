@@ -4,9 +4,11 @@
 Commands:
   start                          Start Supervisor subprocess (records PID)
   stop                           Stop Supervisor gracefully (SIGTERM → SIGKILL)
-  resume-from-safe-stop          Resume from safe_stop state (requires --reason)
+  resume-from-safe-stop          Resume from safe_stop state and release the entry
+                                 halt (requires --reason)
   run-reconciler                 Trigger manual reconciliation
-  emergency-flat-all             Flatten all positions (2-factor required)
+  emergency-flat-all             Halt entries and flatten all positions (2-factor
+                                 required)
 
 Usage:
     python scripts/ctl.py start [--confirm-live-trading]
@@ -18,11 +20,12 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import click
@@ -35,9 +38,10 @@ if str(_src_root) not in sys.path:
 
 from fx_ai_trading.adapters.notifier.file import FileNotifier  # noqa: E402
 from fx_ai_trading.common.clock import Clock, WallClock  # noqa: E402
-from fx_ai_trading.common.exceptions import AccountTypeMismatch, ConfigError  # noqa: E402
+from fx_ai_trading.common.exceptions import ConfigError  # noqa: E402
 from fx_ai_trading.domain.broker import Broker  # noqa: E402
 from fx_ai_trading.domain.notifier import NotifyEvent  # noqa: E402
+from fx_ai_trading.ops import entry_halt  # noqa: E402
 from fx_ai_trading.ops.process_manager import ProcessManager  # noqa: E402
 from fx_ai_trading.ops.two_factor import ConsoleTwoFactor, TwoFactorAuthenticator  # noqa: E402
 from fx_ai_trading.services.emergency_flat import (  # noqa: E402
@@ -54,10 +58,20 @@ _log = logging.getLogger(__name__)
 
 _LOGS_DIR = _repo_root / "logs"
 _PID_FILE = _LOGS_DIR / "supervisor.pid"
+_ENTRY_HALT_FILE = _LOGS_DIR / entry_halt.FILE_NAME
 
 # ---------------------------------------------------------------------------
 # Helpers — testable internal functions
 # ---------------------------------------------------------------------------
+
+
+def _echo(message: str, *, err: bool = False) -> None:
+    """click.echo that never raises: a console problem must not stop a flat."""
+    try:
+        click.echo(message, err=err)
+    except Exception:  # noqa: BLE001 — e.g. a character the console cannot encode
+        with contextlib.suppress(Exception):
+            click.echo(message.encode("ascii", "replace").decode("ascii"), err=err)
 
 
 def _ensure_logs_dir() -> None:
@@ -105,24 +119,24 @@ def _do_emergency_flat_positions(
         except Exception as exc:  # noqa: BLE001 — must not block the broker-side flat
             db_problem = f"DB unusable ({type(exc).__name__}): closes were not recorded"
     else:
-        click.echo("DATABASE_URL not set: closes are not recorded in the DB.")
+        _echo("DATABASE_URL not set: closes are not recorded in the DB.")
 
     report = flatten_account(broker=broker, account_id=account_id, state_manager=state_manager)
     if db_problem is not None:
         report.problems.append(db_problem)
 
-    click.echo(
+    _echo(
         f"Emergency flat: {len(report.closed)} position(s) closed at the broker, "
         f"{report.db_closed} DB row(s) closed."
     )
     for problem in report.problems:
-        click.echo(f"PROBLEM: {problem}", err=True)
+        _echo(f"PROBLEM: {problem}", err=True)
     if report.remaining is None:
-        click.echo("STILL OPEN: unknown — the broker could not be read. Check it now.", err=True)
+        _echo("STILL OPEN: unknown. The broker could not be read. Check it now.", err=True)
     for position in report.remaining or []:
-        click.echo(f"STILL OPEN: {position.instrument} {position.side} {position.units}", err=True)
+        _echo(f"STILL OPEN: {position.instrument} {position.side} {position.units}", err=True)
     if report.confirmed_flat:
-        click.echo("The broker reports no open positions.")
+        _echo("The broker reports no open positions.")
     return report
 
 
@@ -142,96 +156,128 @@ def _do_emergency_flat(
     2-factor challenge was rejected, if no broker is usable, or if anything
     is still open or unknown; what remains is printed.
 
-    PR-α (U-9): once 2-factor is confirmed and the FileNotifier event has
-    been written, this function additionally
-      1. appends an ``emergency_flat_initiated`` entry to ``SafeStopJournal``
-         (durable, append-only — survives DB failure),
-      2. requests Supervisor stop via ``ProcessManager.stop()`` so that the
-         existing in-Supervisor signal handler fires
-         ``trigger_safe_stop`` and produces the canonical
-         ``safe_stop.triggered`` journal entry, and
-      3. calls ``_do_emergency_flat_positions()`` to close every position
-         the broker holds (*broker*, or one built from the OANDA_* variables).
-    Supervisor-未起動時 (PID file 不在 / 死プロセス) は journal append のみ
-    実行し stop は no-op (fail-safe; cross-process magic は導入しない).
-    DB 接続失敗時も broker 側の決済は行い、False を返す.
+    Once 2-factor is confirmed, in this order:
+      1. halt entries: runners that send real orders stop opening positions
+         until ``resume-from-safe-stop`` (their exits keep running),
+      2. append ``emergency_flat_initiated`` to ``SafeStopJournal`` and send
+         the FileNotifier critical event,
+      3. close every position the broker holds (*broker*, or one built from
+         the OANDA_* variables),
+      4. request Supervisor stop via ``ProcessManager.stop()``, whose signal
+         handler fires ``trigger_safe_stop`` (PR-α / U-9).  No-op when no
+         Supervisor is running.
+    The closes come before the stop because the stop can take many seconds or
+    fail, and the halt already keeps positions from being opened.  A loop
+    closing at the same moment is harmless: every close is reduce-only.
+
+    A failing step never prevents the ones after it; it is reported at the
+    end and makes the result False.
     """
-    click.echo("=" * 60)
-    click.echo("EMERGENCY FLAT ALL — 2-factor confirmation required")
-    click.echo("=" * 60)
+    _env = env if env is not None else os.environ
+    account_id = _env.get("OANDA_ACCOUNT_ID", "").strip()
+    environment = _env.get("OANDA_ENVIRONMENT", "").strip()
+
+    _echo("=" * 60)
+    _echo("EMERGENCY FLAT ALL: 2-factor confirmation required")
+    _echo(f"OANDA account: {account_id or '(not set)'}")
+    _echo(f"OANDA environment: {environment or '(not set)'}")
+    _echo("=" * 60)
 
     if not two_factor.run_challenge():
         _log.warning("emergency-flat-all: 2-factor confirmation REJECTED — aborted")
-        click.echo("Operation aborted: confirmation failed.")
+        _echo("Operation aborted: confirmation failed.")
         return False
 
     _log.critical("emergency-flat-all: 2-factor CONFIRMED — executing emergency flat")
 
-    _ensure_logs_dir()
     _clock: Clock = clock or WallClock()
     occurred_at = _clock.now()
+    failures: list[str] = []
 
-    event = NotifyEvent(
-        event_code="EMERGENCY_FLAT_ALL",
-        severity="critical",
-        payload={"initiator": "ctl", "pid": os.getpid()},
-        occurred_at=occurred_at,
-    )
-
-    _notifier = notifier or FileNotifier(log_path=_LOGS_DIR / "notifications.jsonl")
-    _notifier.send(event, severity="critical", payload=event.payload)
-
-    # PR-α (U-9): wire emergency-flat-all to the SafeStop sequence.
-    # Step 1: durable journal append (independent of Supervisor liveness).
-    _journal = journal or SafeStopJournal(journal_path=_LOGS_DIR / "safe_stop.jsonl")
-    _journal.append(
-        {
-            "event_code": "emergency_flat_initiated",
-            "occurred_at": occurred_at.isoformat(),
-            "initiator": "ctl emergency-flat-all",
-            "pid": os.getpid(),
-        }
-    )
-
-    # Step 2: request Supervisor stop only when one is actually running.
-    # is_running() == False covers both "PID file missing" and "stale PID";
-    # in either case stop is a no-op (fail-safe).
-    _pm = process_manager or ProcessManager(pid_file=_PID_FILE)
-    if _pm.is_running():
-        stopped = _pm.stop()
-        if stopped:
-            click.echo(
-                "Supervisor stop requested. safe_stop sequence delegated to its signal handler."
-            )
-        else:
-            click.echo("Supervisor stop requested but process was not running.")
-    else:
-        _log.info("emergency-flat-all: Supervisor not running — journal recorded, stop is no-op")
-        click.echo("Supervisor not running — journal entry recorded; stop skipped (fail-safe).")
-
-    click.echo("Emergency flat request recorded. Notifier critical event sent.")
-
-    # Step 3: flatten the real account.  Without a usable broker nothing is
-    # closed anywhere, so the DB must not say otherwise.
-    _env = env if env is not None else os.environ
-    if broker is None:
+    def attempt(what: str, step: Callable[[], None]) -> None:
         try:
-            broker = _build_flat_broker(_env)
-        except (AccountTypeMismatch, ConfigError, ValueError) as exc:
-            _log.critical("emergency-flat: REFUSED, no usable broker: %s", exc)
-            click.echo(
-                f"REFUSED: no usable broker ({exc}). NO POSITION WAS CLOSED and the DB is "
-                "unchanged. Close the positions on the broker's own screen now.",
-                err=True,
-            )
-            return False
-    report = _do_emergency_flat_positions(
-        broker=broker,
-        account_id=_env.get("OANDA_ACCOUNT_ID", "").strip(),
-        db_url=_env.get("DATABASE_URL", "").strip(),
-        clock=_clock,
+            step()
+        except Exception as exc:  # noqa: BLE001 — the closes must still happen
+            _log.exception("emergency-flat-all: %s failed", what)
+            failures.append(f"{what} failed: {type(exc).__name__}: {exc}")
+
+    def record() -> None:
+        _ensure_logs_dir()
+        _journal = journal or SafeStopJournal(journal_path=_LOGS_DIR / "safe_stop.jsonl")
+        _journal.append(
+            {
+                "event_code": "emergency_flat_initiated",
+                "occurred_at": occurred_at.isoformat(),
+                "initiator": "ctl emergency-flat-all",
+                "pid": os.getpid(),
+            }
+        )
+
+    def notify() -> None:
+        event = NotifyEvent(
+            event_code="EMERGENCY_FLAT_ALL",
+            severity="critical",
+            payload={"initiator": "ctl", "pid": os.getpid()},
+            occurred_at=occurred_at,
+        )
+        _notifier = notifier or FileNotifier(log_path=_LOGS_DIR / "notifications.jsonl")
+        _notifier.send(event, severity="critical", payload=event.payload)
+
+    def stop_supervisor() -> None:
+        # is_running() == False covers both "PID file missing" and "stale PID".
+        _pm = process_manager or ProcessManager(pid_file=_PID_FILE)
+        if not _pm.is_running():
+            _echo("Supervisor not running: stop skipped.")
+        elif _pm.stop():
+            _echo("Supervisor stop requested. safe_stop sequence delegated to its signal handler.")
+        else:
+            _echo("Supervisor stop requested but process was not running.")
+
+    attempt(
+        "ENTRY HALT (runners may open new positions; stop them by hand)",
+        lambda: entry_halt.engage(
+            _ENTRY_HALT_FILE, reason="ctl emergency-flat-all", occurred_at=occurred_at
+        ),
     )
-    return report.confirmed_flat and not report.problems
+    attempt("journal entry", record)
+    attempt("notification", notify)
+
+    # Without a usable broker nothing is closed anywhere, so the DB must not
+    # say otherwise.
+    flat = False
+    try:
+        if broker is None:
+            broker = _build_flat_broker(_env)
+    except Exception as exc:  # noqa: BLE001 — whatever it is, the operator must act now
+        _log.critical("emergency-flat: REFUSED, no usable broker: %s", exc)
+        failures.append(
+            f"REFUSED: no usable broker ({exc}). NO POSITION WAS CLOSED and the DB is "
+            "unchanged. Close the positions on the broker's own screen now."
+        )
+    else:
+        try:
+            report = _do_emergency_flat_positions(
+                broker=broker,
+                account_id=account_id,
+                db_url=_env.get("DATABASE_URL", "").strip(),
+                clock=_clock,
+            )
+            flat = report.confirmed_flat and not report.problems
+        except Exception as exc:  # noqa: BLE001
+            _log.exception("emergency-flat-all: closing the positions failed")
+            failures.append(
+                f"closing the positions failed ({type(exc).__name__}: {exc}). "
+                "Positions may still be open: check the broker's own screen now."
+            )
+
+    attempt("Supervisor stop", stop_supervisor)
+
+    if entry_halt.active(_ENTRY_HALT_FILE) is not None:
+        _echo("New entries are halted until `ctl resume-from-safe-stop`.")
+    _echo("An order already on its way can still fill after this: check the broker again.")
+    for failure in failures:
+        _echo(f"PROBLEM: {failure}", err=True)
+    return flat and not failures
 
 
 def _do_resume(
@@ -239,7 +285,10 @@ def _do_resume(
     journal: SafeStopJournal | None = None,
     clock: Clock | None = None,
 ) -> None:
-    """Record a safe_stop resume event to the journal."""
+    """Record a safe_stop resume event to the journal, then allow entries again.
+
+    The entry halt is released only once the resume is on record.
+    """
     _ensure_logs_dir()
     _clock: Clock = clock or WallClock()
     entry = {
@@ -251,7 +300,9 @@ def _do_resume(
     _journal = journal or SafeStopJournal(journal_path=_LOGS_DIR / "safe_stop.jsonl")
     _journal.append(entry)
     _log.info("resume-from-safe-stop: reason=%s", reason)
-    click.echo(json.dumps(entry, ensure_ascii=False))
+    _echo(json.dumps(entry, ensure_ascii=False))
+    if entry_halt.release(_ENTRY_HALT_FILE):
+        _echo("Entry halt released: runners may open positions again.")
 
 
 # ---------------------------------------------------------------------------
@@ -278,13 +329,13 @@ def start(confirm_live_trading: bool) -> None:
     try:
         pid = pm.start()
     except RuntimeError as exc:
-        click.echo(f"Error: {exc}", err=True)
+        _echo(f"Error: {exc}", err=True)
         sys.exit(1)
 
-    click.echo(f"Supervisor started (PID {pid}).")
+    _echo(f"Supervisor started (PID {pid}).")
     if confirm_live_trading:
         _log.info("ctl start --confirm-live-trading: operator_confirmed=True")
-        click.echo("Live trading confirmation flag set.")
+        _echo("Live trading confirmation flag set.")
 
 
 @cli.command()
@@ -293,25 +344,25 @@ def stop() -> None:
     pm = ProcessManager(pid_file=_PID_FILE)
     stopped = pm.stop()
     if stopped:
-        click.echo("Supervisor stopped.")
+        _echo("Supervisor stopped.")
     else:
-        click.echo("No running Supervisor found.", err=True)
+        _echo("No running Supervisor found.", err=True)
         sys.exit(1)
 
 
 @cli.command("resume-from-safe-stop")
 @click.option("--reason", required=True, help="Reason for resuming (audit log entry).")
 def resume_from_safe_stop(reason: str) -> None:
-    """Resume from safe_stop state. Records reason in safe_stop.jsonl."""
+    """Resume from safe_stop state: record the reason and release the entry halt."""
     _do_resume(reason)
-    click.echo("Safe-stop resume recorded.")
+    _echo("Safe-stop resume recorded.")
 
 
 @cli.command("run-reconciler")
 def run_reconciler() -> None:
     """Trigger manual reconciliation (logs intent; real wiring in M15)."""
     _log.info("ctl run-reconciler: manual reconciliation requested")
-    click.echo("Manual reconciliation triggered. Check logs for progress.")
+    _echo("Manual reconciliation triggered. Check logs for progress.")
 
 
 @cli.command("emergency-flat-all")

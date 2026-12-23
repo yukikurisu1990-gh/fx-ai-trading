@@ -925,9 +925,9 @@ cycle_id (分足単位)
 |---|---|---|
 | `python scripts/ctl.py start` | アプリ起動 (起動シーケンス 2.1 を実行) | 運用者 |
 | `python scripts/ctl.py stop` | graceful 停止 (SIGTERM → SIGKILL on timeout) | 運用者 |
-| `python scripts/ctl.py resume-from-safe-stop --reason=` | safe_stop 復帰 (reason 必須) | 運用者 |
+| `python scripts/ctl.py resume-from-safe-stop --reason=` | safe_stop 復帰 + 新規建ての停止の解除 (reason 必須) | 運用者 |
 | `python scripts/ctl.py run-reconciler` | Reconciler 手動 kick | 運用者 |
-| `python scripts/ctl.py emergency-flat-all` | 全ポジション即クローズ + reject モード (**2-factor 必須**、`TwoFactorAuthenticator` Protocol = implementation_contracts §2.18 / phase6 §6.14 / §15.3) | 運用者 (緊急時のみ) |
+| `python scripts/ctl.py emergency-flat-all` | 新規建ての停止 + 全ポジション即クローズ + Supervisor 停止。詳細は phase6 §6.14 (**2-factor 必須**、`TwoFactorAuthenticator` Protocol = implementation_contracts §2.18 / phase6 §6.14 / §15.3) | 運用者 (緊急時のみ) |
 | 学習 job enqueue | Streamlit Learning UI から実行 (Iter2、M21 / §15.1 §15.3、`ctl` コマンドは Iter2 では未提供) | 運用者 / UI |
 | backtest enqueue | Phase 7+ で `python scripts/ctl.py enqueue-backtest` 追加予定 (Iter2 未実装) | 運用者 |
 | `python scripts/ctl.py run-archive-job --table= --partition=` | Cold Archive 手動 kick (Phase 7+) | 運用者 |
