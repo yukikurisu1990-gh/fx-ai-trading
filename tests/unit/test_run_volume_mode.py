@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from fx_ai_trading.domain.broker import OrderResult
 from scripts.run_volume_mode import (
     Config,
     SessionState,
     VolumeRunner,
+    _build_argparser,
     _config_from_args,
     _parse_hours_jst,
     _quote_volume_usd,
@@ -336,3 +339,141 @@ class TestSessionState:
         s.record_hourly(5500.0)
         # Cutoff = 5500 - 3600 = 1900 → only 5000 and 5500 survive.
         assert s.hourly_window == [5000.0, 5500.0]
+
+
+# ---------------------------------------------------------------------------
+# One round trip — protection and recovery
+# ---------------------------------------------------------------------------
+
+
+def _filled(price: float | None = 150.005) -> OrderResult:
+    return OrderResult("cid", "bk", "filled", 5000, price)
+
+
+class _CycleBroker:
+    """Each argument is a value to return or an exception to raise."""
+
+    account_id = "FAKE"
+
+    def __init__(self, *, reply=None, found=None, held=(), closed=(150.1, 50.0, "tx")) -> None:
+        self.reply = reply if reply is not None else _filled()
+        self.found = found
+        self.held = held
+        self.closed = closed
+        self.requests = []
+        self.closes = []
+
+    @staticmethod
+    def _answer(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def place_order(self, request):
+        self.requests.append(request)
+        return self._answer(self.reply)
+
+    def find_order(self, _cid):
+        return self._answer(self.found)
+
+    def get_positions(self, _account_id):
+        return list(self._answer(self.held))
+
+    def close_position(self, instrument, side):
+        self.closes.append((instrument, side))
+        return self._answer(self.closed)
+
+
+_HELD = SimpleNamespace(instrument="USD_JPY", side="long", units=5000)
+
+
+class TestRunCycle:
+    @pytest.fixture(autouse=True)
+    def _no_sleep(self, monkeypatch):
+        monkeypatch.setattr("scripts.run_volume_mode.time.sleep", lambda _s: None)
+
+    @staticmethod
+    def _run(broker, **state):
+        cfg = _cfg(time_stop_sec=0.0, cooloff_min_sec=0.0)
+        log = _FakeLog()
+        feed = _FakeQuoteFeed(_FakeQuote(bid=150.000, ask=150.005))
+        runner = VolumeRunner(cfg, broker, feed, log)  # type: ignore[arg-type]
+        for k, v in state.items():
+            setattr(runner.state, k, v)
+        runner._run_cycle()
+        return runner, log
+
+    @pytest.mark.parametrize(("side", "stop"), [("long", 149.975), ("short", 150.030)])
+    def test_entry_carries_a_broker_side_stop(self, side, stop):
+        broker = _CycleBroker()
+        runner, _ = self._run(broker, next_side=side)
+        assert broker.requests[0].sl == pytest.approx(stop)
+        assert broker.closes == [("USD_JPY", side)]
+        assert runner.state.daily_trades == 1
+
+    def test_no_quote_no_entry(self):
+        broker = _CycleBroker()
+        runner = VolumeRunner(
+            _cfg(),
+            broker,
+            _FakeQuoteFeed(RuntimeError("no quote")),
+            _FakeLog(),  # type: ignore[arg-type]
+        )
+        runner._run_cycle()
+        assert broker.requests == []
+
+    @pytest.mark.parametrize("reply", [TimeoutError("lost"), _filled(None)])
+    def test_lost_reply_of_a_filled_open_is_adopted(self, reply):
+        broker = _CycleBroker(reply=reply, found=_filled(150.010))
+        runner, log = self._run(broker)
+        assert len(broker.requests) == 1
+        assert broker.closes == [("USD_JPY", "long")]
+        assert runner.state.halt_reason is None
+        opened = [f for e, f in log.events if e == "cycle.opened"]
+        assert opened[0]["fill_price"] == 150.010
+
+    def test_failed_open_on_a_flat_account_goes_on(self):
+        broker = _CycleBroker(reply=RuntimeError("rejected"), found=None)
+        runner, _ = self._run(broker)
+        assert runner.state.halt_reason is None
+        assert runner.state.daily_trades == 0
+        assert broker.closes == []
+
+    def test_failed_open_that_left_a_position_is_closed_and_halts(self):
+        broker = _CycleBroker(reply=TimeoutError("lost"), found=None, held=[_HELD])
+        runner, _ = self._run(broker)
+        assert broker.closes == [("USD_JPY", "long")]
+        assert runner.state.halt_reason == "open_unconfirmed"
+
+    @pytest.mark.parametrize(
+        "answers",
+        [
+            {"found": ConnectionError("down")},
+            {"held": ConnectionError("down")},
+            {"held": [_HELD], "closed": RuntimeError("refused")},
+        ],
+    )
+    def test_unclear_state_after_a_failed_open_halts(self, answers):
+        runner, _ = self._run(_CycleBroker(reply=TimeoutError("lost"), **answers))
+        assert runner.state.halt_reason == "open_unconfirmed"
+        assert runner._gate() == "open_unconfirmed"
+
+    def test_stop_that_fired_before_the_close_is_booked_as_a_loss(self):
+        broker = _CycleBroker(closed=RuntimeError("no position to close"), held=[])
+        runner, log = self._run(broker)
+        assert runner.state.halt_reason is None
+        assert runner.state.daily_pnl_jpy == pytest.approx(-150.0)  # 3 pips x 5000
+        closed = [f for e, f in log.events if e == "cycle.closed"]
+        assert closed[0]["stop_reason"] == "broker_sl"
+
+    @pytest.mark.parametrize("held", [[_HELD], ConnectionError("down")])
+    def test_close_failure_that_is_not_verified_flat_halts(self, held):
+        runner, _ = self._run(_CycleBroker(closed=RuntimeError("timeout"), held=held))
+        assert runner.state.halt_reason == "close_failed"
+        assert runner.state.daily_trades == 0
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan"])
+def test_sl_pip_must_be_positive(value):
+    with pytest.raises(SystemExit, match="sl-pip"):
+        _config_from_args(_build_argparser().parse_args([f"--sl-pip={value}"]))

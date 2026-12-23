@@ -109,12 +109,13 @@ def _make_oanda_broker_with_fake_client(account_type: str = "demo") -> OandaBrok
             "price": "1.10000",
         },
     }
-    api_client = OandaAPIClient(access_token="tok", environment="practice", api=fake_api)
+    environment = {"demo": "practice", "live": "live"}[account_type]
+    api_client = OandaAPIClient(access_token="tok", environment=environment, api=fake_api)
     return OandaBroker(
         account_id="acc-1",
         access_token="tok",
         account_type=account_type,
-        environment="practice",
+        environment=environment,
         api_client=api_client,
     )
 

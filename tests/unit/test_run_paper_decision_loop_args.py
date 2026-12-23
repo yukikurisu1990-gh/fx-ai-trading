@@ -273,49 +273,50 @@ class TestPhase9XKFlags:
 
 
 class TestDailyDrawdownBrake:
-    from datetime import date as _date
+    """The JPY pair needs no rate; conversion is in test_decision_loop_safety.py."""
 
-    def _make_engine(self, daily_loss: float):
-        """Return a mock Engine whose connect() returns the given daily_loss sum."""
-        from unittest.mock import MagicMock
+    @staticmethod
+    def _check(engine) -> str:
+        from datetime import UTC, datetime
 
-        row = MagicMock()
-        row.__getitem__ = lambda self, i: daily_loss
-        conn = MagicMock()
-        conn.__enter__ = lambda s: s
-        conn.__exit__ = MagicMock(return_value=False)
-        conn.execute.return_value.one.return_value = row
-        engine = MagicMock()
-        engine.connect.return_value = conn
-        return engine
+        brake = runner._DailyDrawdownBrake(opening_balance=300_000.0, dd_pct=3.0)
+        return brake.check(
+            engine=engine,
+            account_id="acc-1",
+            now=datetime(2026, 4, 28, 12, 0, tzinfo=UTC),
+            open_pnl_jpy=0.0,
+            price_of=lambda _instrument: None,
+        )
 
-    def _today(self):
-        from datetime import date
+    def _check_loss(self, pnl_jpy: float) -> str:
+        from sqlalchemy import create_engine, text
 
-        return date(2026, 4, 28)
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE orders (order_id, account_id, instrument)"))
+            conn.execute(text("CREATE TABLE close_events (order_id, closed_at, pnl_realized)"))
+            conn.execute(text("INSERT INTO orders VALUES ('o1', 'acc-1', 'USD_JPY')"))
+            conn.execute(
+                text("INSERT INTO close_events VALUES ('o1', '2026-04-28T01:00:00+00:00', :p)"),
+                {"p": pnl_jpy},
+            )
+        return self._check(engine)
 
     def test_not_engaged_when_loss_below_threshold(self) -> None:
-        brake = runner._DailyDrawdownBrake(opening_balance=300_000.0, dd_pct=3.0)
-        engine = self._make_engine(-5_000.0)  # 5k loss < 9k threshold (3% of 300k)
-        assert brake.is_engaged(engine, self._today()) is False
+        assert self._check_loss(-5_000.0) == "ok"  # 5k loss < 9k threshold (3% of 300k)
 
     def test_engaged_when_loss_exceeds_threshold(self) -> None:
-        brake = runner._DailyDrawdownBrake(opening_balance=300_000.0, dd_pct=3.0)
-        engine = self._make_engine(-10_000.0)  # 10k loss > 9k threshold
-        assert brake.is_engaged(engine, self._today()) is True
+        assert self._check_loss(-10_000.0) == "engaged"  # 10k loss > 9k threshold
 
     def test_exactly_at_threshold_not_engaged(self) -> None:
-        brake = runner._DailyDrawdownBrake(opening_balance=300_000.0, dd_pct=3.0)
-        engine = self._make_engine(-9_000.0)  # exactly 3% — strict less-than
-        assert brake.is_engaged(engine, self._today()) is False
+        assert self._check_loss(-9_000.0) == "ok"  # exactly 3% — strict less-than
 
-    def test_db_error_falls_through_safely(self) -> None:
+    def test_db_error_fails_closed(self) -> None:
         from unittest.mock import MagicMock
 
-        brake = runner._DailyDrawdownBrake(opening_balance=300_000.0, dd_pct=3.0)
         engine = MagicMock()
         engine.connect.side_effect = RuntimeError("DB down")
-        assert brake.is_engaged(engine, self._today()) is False
+        assert self._check(engine) == "unknown"
 
 
 # ---------------------------------------------------------------------------

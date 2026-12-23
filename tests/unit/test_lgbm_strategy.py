@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import lightgbm as lgb
 import numpy as np
 import pytest
 
+from fx_ai_trading.common.exceptions import ConfigError
 from fx_ai_trading.domain.feature import FeatureSet
 from fx_ai_trading.domain.strategy import StrategyContext
+from fx_ai_trading.services.feature_service import FEATURE_VERSION
 from fx_ai_trading.services.strategies.lgbm_strategy import LGBMStrategy
 
 # ---------------------------------------------------------------------------
@@ -38,13 +41,21 @@ _FEATURE_COLS = [
 ]
 
 
-def _make_manifest(model_dir: Path) -> None:
+def _make_manifest(model_dir: Path, **overrides) -> None:
+    """Write a valid manifest; an override of None drops the field."""
     manifest = {
+        "feature_version": FEATURE_VERSION,
+        "code_sha": "0" * 40,
+        "config_hash": "abc123",
+        "label_contract": {"horizon": 20},
+        "cost_contract": {"spread_pips": 1.0},
         "feature_cols": _FEATURE_COLS,
         "tp_mult": 1.5,
         "sl_mult": 1.0,
         "trained_pairs": ["USD_JPY", "EUR_USD"],
     }
+    manifest.update(overrides)
+    manifest = {k: v for k, v in manifest.items() if v is not None}
     (model_dir / "manifest.json").write_text(json.dumps(manifest))
 
 
@@ -122,6 +133,34 @@ class TestLGBMStrategyInit:
     def test_raises_if_manifest_missing(self, tmp_path):
         with pytest.raises(FileNotFoundError, match="manifest not found"):
             LGBMStrategy(model_dir=tmp_path)
+
+    @pytest.mark.parametrize(
+        ("overrides", "named"),
+        [
+            ({"feature_version": None}, "feature_version"),
+            ({"feature_version": "v3"}, "feature_version"),
+            ({"code_sha": None}, "code_sha"),
+            ({"code_sha": "unknown"}, "code_sha"),
+            ({"config_hash": ""}, "config_hash"),
+            ({"label_contract": {}}, "label_contract"),
+            ({"cost_contract": None}, "cost_contract"),
+        ],
+    )
+    def test_unverified_model_is_refused_before_unpickling(self, tmp_path, overrides, named):
+        _make_manifest(tmp_path, **overrides)
+        (tmp_path / "USD_JPY.joblib").write_bytes(b"not read")
+        with patch("joblib.load") as load, pytest.raises(ConfigError, match=named):
+            LGBMStrategy(model_dir=tmp_path)
+        load.assert_not_called()
+
+    def test_unverified_model_loads_with_the_override_and_warns(self, tmp_path, caplog):
+        import joblib
+
+        _make_manifest(tmp_path, feature_version=None, code_sha=None)
+        joblib.dump(_make_tiny_lgbm(), tmp_path / "USD_JPY.joblib")
+        strategy = LGBMStrategy(model_dir=tmp_path, allow_unverified_model=True)
+        assert "USD_JPY" in strategy._models
+        assert "unverified model" in caplog.text
 
     def test_loads_manifest_feature_cols(self, tmp_path):
         import joblib

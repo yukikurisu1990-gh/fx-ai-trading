@@ -24,6 +24,9 @@ class OrderRequest:
 
     client_order_id must be a ULID (6.4) for idempotency.
     side: 'long' | 'short'
+    reduce_only: True for every order that closes a position.  A broker must
+        never open or grow a position from such an order, so a close that
+        races a broker-side SL/TP cannot turn into a new opposite position.
     """
 
     client_order_id: str
@@ -34,11 +37,16 @@ class OrderRequest:
     tp: float | None = None
     sl: float | None = None
     expires_at: datetime | None = None
+    reduce_only: bool = False
 
 
 @dataclass(frozen=True)
 class OrderResult:
-    """Result of a place_order call."""
+    """Result of a place_order / find_order call.
+
+    status: 'filled' | 'pending' | 'rejected' | 'cancelled' (or an
+    adapter-specific failure value).  Only 'filled' means units changed hands.
+    """
 
     client_order_id: str
     broker_order_id: str
@@ -137,6 +145,16 @@ class Broker(ABC):
     @abstractmethod
     def get_recent_transactions(self, since: str) -> list[BrokerTransactionEvent]:
         """Return transactions since the given bookmark."""
+
+    def find_order(self, client_order_id: str) -> OrderResult | None:
+        """Look an order up by the client ID it was submitted with.
+
+        Used after a submission whose outcome is unknown (timeout, dropped
+        connection).  Returns None only when the broker positively reports
+        that no such order exists; any other failure raises, because "could
+        not find out" must not be read as "was not placed".
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot look up orders by client ID")
 
     # ------------------------------------------------------------------
     # Protected contract method (Decision 2.6.1-1)

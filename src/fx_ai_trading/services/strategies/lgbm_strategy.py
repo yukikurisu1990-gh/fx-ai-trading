@@ -28,14 +28,20 @@ import joblib
 import lightgbm as lgb
 import numpy as np
 
+from fx_ai_trading.common.exceptions import ConfigError
 from fx_ai_trading.domain.ev_contract import EV_UNIT_PIPS_POST_COST, ev_after_cost_pips
 from fx_ai_trading.domain.feature import FeatureSet
 from fx_ai_trading.domain.strategy import StrategyContext, StrategySignal
+from fx_ai_trading.services.feature_service import FEATURE_VERSION
 
 _log = logging.getLogger(__name__)
 
 _DEFAULT_MODEL_DIR = Path(__file__).resolve().parents[4] / "models" / "lgbm"
 _DEFAULT_THRESHOLD = 0.40
+
+# Manifest fields without which nobody can say what a model was trained on
+# (written by train_lgbm_models.py, F5-E).
+_PROVENANCE_FIELDS = ("code_sha", "config_hash", "label_contract", "cost_contract")
 
 _PIP_SIZE: dict[str, float] = {
     "AUD_CAD": 0.0001,
@@ -61,6 +67,19 @@ _PIP_SIZE: dict[str, float] = {
 }
 
 
+def _manifest_problems(manifest: dict) -> list[str]:
+    """What keeps *manifest* from vouching for its models; empty when nothing."""
+    problems = []
+    version = manifest.get("feature_version")
+    if version != FEATURE_VERSION:
+        problems.append(f"feature_version is {version!r}, running {FEATURE_VERSION!r}")
+    # The training script writes "unknown" when git could not name the commit.
+    missing = [f for f in _PROVENANCE_FIELDS if manifest.get(f) in (None, "", {}, "unknown")]
+    if missing:
+        problems.append(f"no {', '.join(missing)}")
+    return problems
+
+
 class LGBMStrategy:
     """Multi-instrument LGBM strategy (Phase 9.5-A).
 
@@ -71,6 +90,12 @@ class LGBMStrategy:
         model_dir:  Directory containing {instrument}.joblib and manifest.json.
         threshold:  Minimum P(win) to emit a long/short signal (default 0.40).
         strategy_id: Identifier used in strategy_signals table.
+        allow_unverified_model: Load the models even when the manifest lacks
+            the feature version or provenance.  For paper use only.
+
+    Raises:
+        ConfigError: the manifest does not show that the models match the
+            running feature version, or lacks provenance.
     """
 
     _STRATEGY_TYPE = "lgbm_classifier"
@@ -81,6 +106,8 @@ class LGBMStrategy:
         model_dir: Path = _DEFAULT_MODEL_DIR,
         threshold: float = _DEFAULT_THRESHOLD,
         strategy_id: str = "lgbm",
+        *,
+        allow_unverified_model: bool = False,
     ) -> None:
         self._threshold = threshold
         self._strategy_id = strategy_id
@@ -92,6 +119,13 @@ class LGBMStrategy:
                 "Run scripts/train_lgbm_models.py first."
             )
         manifest = json.loads(manifest_path.read_text())
+        # Before any joblib.load: unpickling a model runs its code.
+        problems = _manifest_problems(manifest)
+        if problems:
+            message = f"LGBMStrategy: unverified model in {model_dir}: {'; '.join(problems)}"
+            if not allow_unverified_model:
+                raise ConfigError(message)
+            _log.warning("%s — loaded because the override is set", message)
         self._feature_cols: list[str] = manifest["feature_cols"]
         self._tp_mult: float = manifest.get("tp_mult", 1.5)
         self._sl_mult: float = manifest.get("sl_mult", 1.0)

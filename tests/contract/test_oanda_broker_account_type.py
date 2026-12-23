@@ -7,9 +7,10 @@ Verifies OANDA-specific aspects of account_type enforcement:
      endpoint: an explicit live-account broker is allowed in code paths
      for M13b gate testing, but place_order using a real network must
      not be exercised in CI.
-  3. account_type 'demo'/'live' propagates through to OandaAPIClient
-     environment selection only via OandaBroker init params (no implicit
-     coupling).
+  3. account_type and environment must describe the same account
+     (demo <-> practice, live <-> live); a contradictory pair is refused at
+     construction, and place_order re-checks against the environment the
+     API client really talks to.
 
 These contracts complement test_broker_account_type_assertion.py which
 covers the cross-broker invariant; this file is OANDA-only.
@@ -23,7 +24,7 @@ import pytest
 
 from fx_ai_trading.adapters.broker.oanda import OandaBroker
 from fx_ai_trading.adapters.broker.oanda_api_client import OandaAPIClient
-from fx_ai_trading.common.exceptions import AccountTypeMismatchRuntime
+from fx_ai_trading.common.exceptions import AccountTypeMismatch, AccountTypeMismatchRuntime
 from fx_ai_trading.domain.broker import OrderRequest
 
 _DEMO_REQUEST = OrderRequest(
@@ -89,18 +90,40 @@ class TestPlaceOrderVerifyBeforeHTTP:
 
 
 # ---------------------------------------------------------------------------
-# environment / account_type independence
+# environment / account_type coupling
 # ---------------------------------------------------------------------------
 
 
-class TestEnvironmentDecoupling:
-    def test_account_type_does_not_pick_environment(self) -> None:
-        # account_type='live' with environment='practice' is allowed at the
-        # broker layer; the demo↔live gate (M13b) is responsible for the
-        # cross-check. Here we only confirm there is no hidden coupling.
-        broker, _ = _make_broker(account_type="live", environment="practice")
-        assert broker.account_type == "live"
-        assert broker.environment == "practice"
+class TestEnvironmentCoupling:
+    @pytest.mark.parametrize(
+        ("account_type", "environment"), [("demo", "live"), ("live", "practice")]
+    )
+    def test_contradictory_pair_is_refused(self, account_type: str, environment: str) -> None:
+        with pytest.raises(AccountTypeMismatch):
+            _make_broker(account_type=account_type, environment=environment)
+
+    def test_injected_client_environment_is_checked(self) -> None:
+        # The declared environment says practice, but the client that would
+        # carry the order talks to live.
+        live_client = OandaAPIClient(access_token="tok", environment="live", api=MagicMock())
+        with pytest.raises(AccountTypeMismatch):
+            OandaBroker(
+                account_id="acc-1",
+                access_token="tok",
+                account_type="demo",
+                environment="practice",
+                api_client=live_client,
+            )
+
+    def test_client_switched_to_live_after_construction_blocks_orders(self) -> None:
+        broker, _ = _make_broker()
+        live_api = MagicMock()
+        broker._api_client = OandaAPIClient(access_token="tok", environment="live", api=live_api)
+        with pytest.raises(AccountTypeMismatchRuntime):
+            broker.place_order(_DEMO_REQUEST)
+        with pytest.raises(AccountTypeMismatchRuntime):
+            broker.close_position("EUR_USD", "long")
+        live_api.request.assert_not_called()
 
     def test_invalid_environment_rejected(self) -> None:
         with pytest.raises(ValueError, match="environment must be"):

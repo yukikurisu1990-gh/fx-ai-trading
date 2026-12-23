@@ -5,7 +5,10 @@ Iteration 2 / M13a scope:
     get_recent_transactions are implemented against the OandaAPIClient
     wrapper (oandapyV20-backed).
   - The 6.18 invariant is preserved: place_order calls
-    _verify_account_type_or_raise() before issuing any HTTP request.
+    _verify_account_type_or_raise() before issuing any HTTP request.  The
+    expected value is derived from the environment the API client really
+    talks to (practice -> demo, live -> live), so the check can fail; a
+    contradictory pair is also refused at construction.
   - Iteration 2 operates demo-only; the live path is reachable in code
     but is gated by the M13b demo→live confirmation work and by
     `expected_account_type` enforcement at startup. CI must not exercise
@@ -37,6 +40,7 @@ from oandapyV20.exceptions import V20Error
 
 from fx_ai_trading.adapters.broker.base import BrokerBase
 from fx_ai_trading.adapters.broker.oanda_api_client import OandaAPIClient
+from fx_ai_trading.common.exceptions import AccountTypeMismatch
 from fx_ai_trading.domain.broker import (
     BrokerOrder,
     BrokerPosition,
@@ -47,6 +51,18 @@ from fx_ai_trading.domain.broker import (
 )
 
 _SIDE_TO_UNITS_SIGN = {"long": 1, "short": -1}
+
+# 6.18: the API environment determines which kind of account is reached.
+_ENVIRONMENT_ACCOUNT_TYPE = {"practice": "demo", "live": "live"}
+
+
+def format_price(instrument: str, price: float) -> str:
+    """Format *price* at OANDA's precision (3 dp for JPY-quoted pairs, else 5).
+
+    OANDA rejects the whole order with PRICE_PRECISION_EXCEEDED when an
+    attached TP/SL carries more decimals than the instrument allows.
+    """
+    return f"{price:.{3 if instrument.endswith('_JPY') else 5}f}"
 
 
 class OandaBroker(BrokerBase):
@@ -70,6 +86,11 @@ class OandaBroker(BrokerBase):
         self._api_client = api_client or OandaAPIClient(
             access_token=access_token, environment=environment
         )
+        for env in (environment, self._api_client.environment):
+            if _ENVIRONMENT_ACCOUNT_TYPE.get(env) != account_type:
+                raise AccountTypeMismatch(
+                    f"account_type={account_type!r} does not match OANDA environment={env!r}"
+                )
 
     @property
     def account_id(self) -> str:
@@ -92,7 +113,7 @@ class OandaBroker(BrokerBase):
 
         Calls _verify_account_type_or_raise first (6.18 invariant).
         """
-        self._verify_account_type_or_raise(self._account_type)
+        self._verify_account_type_or_raise(self._environment_account_type())
         payload = {"order": self._build_market_order_payload(request)}
         response = self._api_client.create_order(self._account_id, payload)
         return self._parse_order_response(request.client_order_id, response)
@@ -133,7 +154,7 @@ class OandaBroker(BrokerBase):
         (most demo/practice) accounts. Returns ``(close_price, realized_pl_jpy,
         transaction_id)`` extracted from the side-specific orderFillTransaction.
         """
-        self._verify_account_type_or_raise(self._account_type)
+        self._verify_account_type_or_raise(self._environment_account_type())
         if side == "long":
             response = self._api_client.close_position(
                 self._account_id, instrument, long_units="ALL"
@@ -154,6 +175,38 @@ class OandaBroker(BrokerBase):
         pl = float(fill.get("pl", 0.0))
         tx_id = str(fill.get("id", ""))
         return price, pl, tx_id
+
+    def find_order(self, client_order_id: str) -> OrderResult | None:
+        """Look up an order by client ID; None only on OANDA's 404."""
+        try:
+            order = self._api_client.get_order_by_client_id(self._account_id, client_order_id)
+        except V20Error as exc:
+            if exc.code == 404:
+                return None
+            raise
+        broker_order_id = str(order.get("id", ""))
+        state = str(order.get("state", ""))
+        if state == "FILLED":
+            # The order record carries no fill price; the fill transaction does.
+            fill_tx = self._api_client.get_transaction(
+                self._account_id, str(order["fillingTransactionID"])
+            )
+            return OrderResult(
+                client_order_id=client_order_id,
+                broker_order_id=broker_order_id,
+                status="filled",
+                filled_units=abs(int(float(fill_tx["units"]))),
+                fill_price=float(fill_tx["price"]),
+            )
+        status = {"CANCELLED": "cancelled", "PENDING": "pending", "TRIGGERED": "pending"}.get(state)
+        if status is None:
+            raise RuntimeError(f"OANDA order @{client_order_id} has unknown state {state!r}")
+        return OrderResult(
+            client_order_id=client_order_id,
+            broker_order_id=broker_order_id,
+            status=status,
+            filled_units=0,
+        )
 
     def get_positions(self, account_id: str) -> list[BrokerPosition]:
         raw = self._api_client.list_open_positions(account_id)
@@ -205,6 +258,10 @@ class OandaBroker(BrokerBase):
     # Private helpers
     # ------------------------------------------------------------------
 
+    def _environment_account_type(self) -> str:
+        """Account type implied by the environment the API client talks to."""
+        return _ENVIRONMENT_ACCOUNT_TYPE[self._api_client.environment]
+
     def _build_market_order_payload(self, request: OrderRequest) -> dict[str, Any]:
         sign = _SIDE_TO_UNITS_SIGN.get(request.side)
         if sign is None:
@@ -214,13 +271,13 @@ class OandaBroker(BrokerBase):
             "instrument": request.instrument,
             "units": str(sign * request.size_units),
             "timeInForce": "FOK",
-            "positionFill": "DEFAULT",
+            "positionFill": "REDUCE_ONLY" if request.reduce_only else "DEFAULT",
             "clientExtensions": {"id": request.client_order_id},
         }
         if request.tp is not None:
-            payload["takeProfitOnFill"] = {"price": f"{request.tp:.5f}"}
+            payload["takeProfitOnFill"] = {"price": format_price(request.instrument, request.tp)}
         if request.sl is not None:
-            payload["stopLossOnFill"] = {"price": f"{request.sl:.5f}"}
+            payload["stopLossOnFill"] = {"price": format_price(request.instrument, request.sl)}
         return payload
 
     def _parse_order_response(self, client_order_id: str, response: dict[str, Any]) -> OrderResult:
@@ -247,6 +304,19 @@ class OandaBroker(BrokerBase):
                 filled_units=abs(int(fill_tx.get("units", 0))),
                 fill_price=float(price_raw) if price_raw is not None else None,
                 message=None,
+            )
+
+        # A FOK order OANDA accepted and then cancelled (no liquidity, market
+        # halted, nothing left to reduce): definitively not filled.
+        cancel_tx = response.get("orderCancelTransaction")
+        if cancel_tx is not None:
+            return OrderResult(
+                client_order_id=client_order_id,
+                broker_order_id=str(cancel_tx.get("orderID") or create_tx.get("id", "")),
+                status="cancelled",
+                filled_units=0,
+                fill_price=None,
+                message=cancel_tx.get("reason"),
             )
 
         return OrderResult(

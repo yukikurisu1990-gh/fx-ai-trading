@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import click
@@ -34,9 +35,15 @@ if str(_src_root) not in sys.path:
 
 from fx_ai_trading.adapters.notifier.file import FileNotifier  # noqa: E402
 from fx_ai_trading.common.clock import Clock, WallClock  # noqa: E402
+from fx_ai_trading.common.exceptions import AccountTypeMismatch, ConfigError  # noqa: E402
+from fx_ai_trading.domain.broker import Broker  # noqa: E402
 from fx_ai_trading.domain.notifier import NotifyEvent  # noqa: E402
 from fx_ai_trading.ops.process_manager import ProcessManager  # noqa: E402
 from fx_ai_trading.ops.two_factor import ConsoleTwoFactor, TwoFactorAuthenticator  # noqa: E402
+from fx_ai_trading.services.emergency_flat import (  # noqa: E402
+    EmergencyFlatReport,
+    flatten_account,
+)
 from fx_ai_trading.supervisor.safe_stop_journal import SafeStopJournal  # noqa: E402
 
 logging.basicConfig(
@@ -57,59 +64,66 @@ def _ensure_logs_dir() -> None:
     _LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _build_flat_broker(env: Mapping[str, str]) -> Broker:
+    """Build the broker for the account named in *env*; raise if it cannot be used."""
+    from fx_ai_trading.adapters.broker.oanda import OandaBroker
+
+    names = ("OANDA_ACCESS_TOKEN", "OANDA_ACCOUNT_ID", "OANDA_ENVIRONMENT")
+    missing = [n for n in names if not env.get(n, "").strip()]
+    if missing:
+        raise ConfigError(f"{', '.join(missing)} not set")
+    environment = env["OANDA_ENVIRONMENT"].strip()
+    return OandaBroker(
+        account_id=env["OANDA_ACCOUNT_ID"].strip(),
+        access_token=env["OANDA_ACCESS_TOKEN"].strip(),
+        account_type="live" if environment == "live" else "demo",
+        environment=environment,
+    )
+
+
 def _do_emergency_flat_positions(
     *,
+    broker: Broker,
     account_id: str,
-    engine: object,
+    db_url: str,
     clock: Clock,
-    broker: object | None = None,
-    quote_feed: object | None = None,
-) -> int:
-    """Issue emergency flat close for all open paper positions.
+) -> EmergencyFlatReport:
+    """Close every position the broker holds and print what is still open.
 
-    Connects to StateManager (DB-backed) and calls run_exit_gate with
-    ``context={"emergency_stop": True}``, which bypasses the stale-quote
-    gate and fires the emergency_stop rule for every open position.
-
-    Args:
-        account_id:  Account scope (must match StateManager's account).
-        engine:      SQLAlchemy Engine (already connected to DATABASE_URL).
-        clock:       Injected time source.
-        broker:      Optional Broker override (default: PaperBroker demo at
-                     nominal_price=0.0).  Inject a real broker in tests.
-        quote_feed:  Optional callable(instrument) → float (default: 0.0 for
-                     all instruments).  Used only for PnL computation inside
-                     run_exit_gate; the emergency_stop rule fires regardless.
-
-    Returns:
-        Number of positions successfully closed (outcome='closed').
+    An empty *db_url* skips the bookkeeping only: real positions are closed
+    whether or not the DB is configured.
     """
-    from fx_ai_trading.adapters.broker.paper import PaperBroker
-    from fx_ai_trading.services.exit_gate_runner import run_exit_gate
-    from fx_ai_trading.services.exit_policy import ExitPolicyService
     from fx_ai_trading.services.state_manager import StateManager
 
-    state_manager = StateManager(engine, account_id=account_id, clock=clock)
-    exit_policy = ExitPolicyService()
-    _broker = broker or PaperBroker(account_type="demo", nominal_price=0.0)
-    _qf = quote_feed if quote_feed is not None else (lambda _: 0.0)
+    state_manager = None
+    db_problem = None
+    if db_url:
+        from sqlalchemy import create_engine
 
-    results = run_exit_gate(
-        broker=_broker,
-        account_id=account_id,
-        clock=clock,
-        state_manager=state_manager,
-        exit_policy=exit_policy,
-        quote_feed=_qf,
-        context={"emergency_stop": True},
+        try:
+            state_manager = StateManager(create_engine(db_url), account_id=account_id, clock=clock)
+        except Exception as exc:  # noqa: BLE001 — must not block the broker-side flat
+            db_problem = f"DB unusable ({type(exc).__name__}): closes were not recorded"
+    else:
+        click.echo("DATABASE_URL not set: closes are not recorded in the DB.")
+
+    report = flatten_account(broker=broker, account_id=account_id, state_manager=state_manager)
+    if db_problem is not None:
+        report.problems.append(db_problem)
+
+    click.echo(
+        f"Emergency flat: {len(report.closed)} position(s) closed at the broker, "
+        f"{report.db_closed} DB row(s) closed."
     )
-    closed = sum(1 for r in results if r.outcome == "closed")
-    _log.info(
-        "emergency-flat: %d/%d positions closed",
-        closed,
-        len(results),
-    )
-    return closed
+    for problem in report.problems:
+        click.echo(f"PROBLEM: {problem}", err=True)
+    if report.remaining is None:
+        click.echo("STILL OPEN: unknown — the broker could not be read. Check it now.", err=True)
+    for position in report.remaining or []:
+        click.echo(f"STILL OPEN: {position.instrument} {position.side} {position.units}", err=True)
+    if report.confirmed_flat:
+        click.echo("The broker reports no open positions.")
+    return report
 
 
 def _do_emergency_flat(
@@ -118,12 +132,15 @@ def _do_emergency_flat(
     clock: Clock | None = None,
     journal: SafeStopJournal | None = None,
     process_manager: ProcessManager | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    broker: Broker | None = None,
 ) -> bool:
     """Execute emergency flat with 2-factor confirmation.
 
-    Returns True if the operation was authorised and executed.
-    Returns False if the 2-factor challenge was rejected.
+    Returns True only if the operation was authorised, the broker reports no
+    open position afterwards and the DB (if configured) agrees.  Returns False if the
+    2-factor challenge was rejected, if no broker is usable, or if anything
+    is still open or unknown; what remains is printed.
 
     PR-α (U-9): once 2-factor is confirmed and the FileNotifier event has
     been written, this function additionally
@@ -133,11 +150,11 @@ def _do_emergency_flat(
          existing in-Supervisor signal handler fires
          ``trigger_safe_stop`` and produces the canonical
          ``safe_stop.triggered`` journal entry, and
-      3. calls ``_do_emergency_flat_positions()`` to close all open paper
-         positions via run_exit_gate(emergency_stop=True) (G-2 fix).
+      3. calls ``_do_emergency_flat_positions()`` to close every position
+         the broker holds (*broker*, or one built from the OANDA_* variables).
     Supervisor-未起動時 (PID file 不在 / 死プロセス) は journal append のみ
     実行し stop は no-op (fail-safe; cross-process magic は導入しない).
-    DB 接続失敗時はエラーログを出力し操作は True を返す (journal 書込み済み).
+    DB 接続失敗時も broker 側の決済は行い、False を返す.
     """
     click.echo("=" * 60)
     click.echo("EMERGENCY FLAT ALL — 2-factor confirmation required")
@@ -194,38 +211,27 @@ def _do_emergency_flat(
 
     click.echo("Emergency flat request recorded. Notifier critical event sent.")
 
-    # Step 3 (G-2 fix): close all open paper positions in the DB.
-    # Reads DATABASE_URL + OANDA_ACCOUNT_ID from env; skips gracefully if absent.
-    _env = env if env is not None else dict(os.environ)
-    _account_id = _env.get("OANDA_ACCOUNT_ID", "").strip()
-    _db_url = _env.get("DATABASE_URL", "").strip()
-    if _account_id and _db_url:
+    # Step 3: flatten the real account.  Without a usable broker nothing is
+    # closed anywhere, so the DB must not say otherwise.
+    _env = env if env is not None else os.environ
+    if broker is None:
         try:
-            from sqlalchemy import create_engine as _create_engine
-
-            _engine = _create_engine(_db_url)
-            closed_count = _do_emergency_flat_positions(
-                account_id=_account_id,
-                engine=_engine,
-                clock=_clock,
-            )
-            click.echo(f"Emergency flat: {closed_count} position(s) closed in DB.")
-        except Exception:
-            _log.exception(
-                "emergency-flat: position close via DB failed — manual close may be required"
-            )
+            broker = _build_flat_broker(_env)
+        except (AccountTypeMismatch, ConfigError, ValueError) as exc:
+            _log.critical("emergency-flat: REFUSED, no usable broker: %s", exc)
             click.echo(
-                "WARNING: DB position close failed. Manual intervention may be required.",
+                f"REFUSED: no usable broker ({exc}). NO POSITION WAS CLOSED and the DB is "
+                "unchanged. Close the positions on the broker's own screen now.",
                 err=True,
             )
-    else:
-        missing = ", ".join(
-            k for k in ("DATABASE_URL", "OANDA_ACCOUNT_ID") if not _env.get(k, "").strip()
-        )
-        _log.warning("emergency-flat: position close skipped — %s not set", missing)
-        click.echo(f"Position close skipped ({missing} not configured).")
-
-    return True
+            return False
+    report = _do_emergency_flat_positions(
+        broker=broker,
+        account_id=_env.get("OANDA_ACCOUNT_ID", "").strip(),
+        db_url=_env.get("DATABASE_URL", "").strip(),
+        clock=_clock,
+    )
+    return report.confirmed_flat and not report.problems
 
 
 def _do_resume(

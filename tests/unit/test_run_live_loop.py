@@ -215,6 +215,17 @@ class TestReadOandaConfigFromEnv:
         )
         assert cfg.environment == "practice"
 
+    @pytest.mark.parametrize("environment", ["live", "LIVE", "Practice", "sandbox"])
+    def test_anything_but_practice_is_refused(self, environment: str) -> None:
+        with pytest.raises(RuntimeError, match="run_live_loop: .*refused"):
+            runner.read_oanda_config_from_env(
+                {
+                    "OANDA_ACCESS_TOKEN": "tok",
+                    "OANDA_ACCOUNT_ID": "acc",
+                    "OANDA_ENVIRONMENT": environment,
+                }
+            )
+
     def test_missing_token_raises_with_runner_prefix(self) -> None:
         with pytest.raises(RuntimeError, match=r"run_live_loop:.*OANDA_ACCESS_TOKEN"):
             runner.read_oanda_config_from_env(env={"OANDA_ACCOUNT_ID": "acct"})
@@ -304,6 +315,19 @@ class TestBuildSupervisorWithLiveDemoStack:
         # BrokerBase stores it on _account_type; OandaBroker has no
         # public account_type property.
         assert broker._account_type == "demo"
+
+    def test_session_close_and_broker_verification_are_wired(self, empty_engine: Engine) -> None:
+        api_client = OandaAPIClient(access_token="tok", environment="practice", api=MagicMock())
+        supervisor, _feed = runner.build_supervisor_with_live_demo_stack(
+            oanda=runner.OandaConfig(access_token="tok", account_id="acc", environment="practice"),
+            instrument="EUR_USD",
+            engine=empty_engine,
+            api_client=api_client,
+            session_flat_lead_minutes=20.0,
+        )
+        attachment = supervisor._exit_gate
+        assert attachment.verify_broker_positions is True
+        assert attachment.session_close_policy.flat_lead.total_seconds() == 1200
 
     def test_broker_and_feed_share_the_injected_api_client(self, empty_engine: Engine) -> None:
         """One REST client per runner: passing ``api_client=`` should be

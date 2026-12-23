@@ -28,6 +28,10 @@ from typing import Any
 _DEFAULT_ENVIRONMENT = "practice"
 _VALID_ENVIRONMENTS = frozenset({"practice", "live"})
 
+# oandapyV20 sets no timeout of its own; without one a lost reply would block
+# the caller for good instead of raising.
+_REQUEST_TIMEOUT_SECONDS = 20.0
+
 
 class OandaAPIClient:
     """Thin wrapper over oandapyV20.API for the endpoints OandaBroker uses."""
@@ -45,7 +49,11 @@ class OandaAPIClient:
         if api is None:
             from oandapyV20 import API
 
-            api = API(access_token=access_token, environment=environment)
+            api = API(
+                access_token=access_token,
+                environment=environment,
+                request_params={"timeout": _REQUEST_TIMEOUT_SECONDS},
+            )
         self._api = api
         self._environment = environment
 
@@ -75,6 +83,14 @@ class OandaAPIClient:
         request = orders.OrdersPending(accountID=account_id)
         response = self._api.request(request)
         return list(response.get("orders", []))
+
+    def get_order_by_client_id(self, account_id: str, client_order_id: str) -> dict[str, Any]:
+        """Return the order dict for *client_order_id* ("@" is OANDA's client-ID prefix)."""
+        from oandapyV20.endpoints import orders
+
+        request = orders.OrderDetails(accountID=account_id, orderID=f"@{client_order_id}")
+        response = self._api.request(request)
+        return dict(response.get("order", {}))
 
     # ------------------------------------------------------------------
     # Position endpoints
@@ -120,6 +136,15 @@ class OandaAPIClient:
         request = transactions.TransactionsSinceID(accountID=account_id, params={"id": since_id})
         response = self._api.request(request)
         return list(response.get("transactions", []))
+
+    def get_transaction(self, account_id: str, transaction_id: str) -> dict[str, Any]:
+        from oandapyV20.endpoints import transactions
+
+        request = transactions.TransactionDetails(
+            accountID=account_id, transactionID=transaction_id
+        )
+        response = self._api.request(request)
+        return dict(response.get("transaction", {}))
 
     # ------------------------------------------------------------------
     # Market data endpoints (used by demo connection check)

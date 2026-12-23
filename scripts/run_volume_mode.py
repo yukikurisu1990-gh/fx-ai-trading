@@ -16,6 +16,10 @@ Safety contract
   ``--account``. ``--account live`` ALSO requires ``--confirm-live-trading``.
 - The 6.18 invariant (``_verify_account_type_or_raise`` on every order)
   carries through unchanged.
+- Every entry carries a stop loss at the broker (``--sl-pip``), so a dead
+  process does not leave an unprotected position.
+- After a failed open the order and the actual position are checked before
+  anything else is sent; an unclear state halts the runner.
 - SIGTERM / SIGINT triggers an immediate flatten-then-halt sequence.
   The process refuses to exit while a USD/JPY position is open.
 - A file lock at ``logs/volume_mode.lock`` prevents two simultaneous
@@ -196,6 +200,8 @@ def _config_from_args(ns: argparse.Namespace) -> Config:
         raise SystemExit("--cooloff-min-sec must be <= --cooloff-max-sec")
     if ns.units_per_trade <= 0 or ns.target_volume_usd <= 0:
         raise SystemExit("--units-per-trade and --target-volume-usd must be positive")
+    if not ns.sl_pip > 0:
+        raise SystemExit("--sl-pip must be positive: every entry carries a broker-side stop")
     return Config(
         instrument=ns.instrument,
         units_per_trade=ns.units_per_trade,
@@ -259,25 +265,26 @@ def _place_market(
     broker: OandaBroker,
     cfg: Config,
     side: str,
-) -> tuple[float, str]:
-    """Place a market order and return (fill_price, client_order_id)."""
-    cid = _new_client_id("vol")
+    *,
+    cid: str,
+    sl: float,
+) -> float:
+    """Place a market order with a broker-side stop loss; return the fill price."""
     req = OrderRequest(
         client_order_id=cid,
         account_id=broker.account_id,
         instrument=cfg.instrument,
         side=side,
         size_units=cfg.units_per_trade,
+        sl=sl,
     )
-    if cfg.dry_run:
-        return 0.0, cid
     result = broker.place_order(req)
     if result.fill_price is None:
         raise RuntimeError(
             f"OANDA returned no fill_price for client_order_id={cid} "
             f"(status={result.status}, message={result.message!r})"
         )
-    return float(result.fill_price), cid
+    return float(result.fill_price)
 
 
 # ---------------------------------------------------------------------------
@@ -345,19 +352,73 @@ class VolumeRunner:
     # Single round-trip cycle
     # ------------------------------------------------------------------
 
+    def _entry_stop(self, side: str) -> float:
+        """Stop-loss price sl_pip away from the price the entry should fill at."""
+        q = self.quote.get_quote(self.cfg.instrument)
+        distance = self.cfg.sl_pip * self.cfg.pip_size
+        return q.ask - distance if side == "long" else q.bid + distance
+
+    def _recover_failed_open(self, cid: str, side: str) -> float | None:
+        """Find out what became of an open that raised.
+
+        Returns the fill price when the order was filled after all.  Otherwise
+        None: either the account is verified flat, or ``halt_reason`` is set.
+        """
+        try:
+            found = self.broker.find_order(cid)
+            if found is not None and found.status == "filled" and found.fill_price is not None:
+                self.log.emit("cycle.open_recovered", client_order_id=cid)
+                return float(found.fill_price)
+            # The order may still be in flight: wait before trusting "flat".
+            time.sleep(60.0)
+            if _flat_position(self.broker, self.cfg.instrument):
+                return None
+            self.state.halt_reason = "open_unconfirmed"
+            self.broker.close_position(self.cfg.instrument, side)
+        except Exception as exc:
+            self.state.halt_reason = "open_unconfirmed"
+            self.log.emit(
+                "cycle.error",
+                phase="open_recovery",
+                error=str(exc),
+                error_type=type(exc).__name__,
+                hint="MANUAL_RECONCILE_REQUIRED",
+            )
+        return None
+
+    def _closed_by_broker(self) -> bool:
+        """After a failed close: is the position verifiably gone already?"""
+        try:
+            return _flat_position(self.broker, self.cfg.instrument)
+        except Exception as exc:
+            self.log.emit(
+                "cycle.error", phase="close_check", error=str(exc), error_type=type(exc).__name__
+            )
+            return False
+
     def _run_cycle(self) -> None:
         cfg = self.cfg
         side = self.state.next_side
 
         # OPEN
         try:
-            entry_price, open_cid = _place_market(self.broker, cfg, side)
+            broker_sl = self._entry_stop(side)
+        except Exception as exc:
+            self.log.emit(
+                "cycle.error", phase="open_quote", error=str(exc), error_type=type(exc).__name__
+            )
+            return
+        open_cid = _new_client_id("vol")
+        try:
+            entry_price = _place_market(self.broker, cfg, side, cid=open_cid, sl=broker_sl)
         except Exception as exc:
             self.log.emit(
                 "cycle.error", phase="open", error=str(exc), error_type=type(exc).__name__
             )
-            time.sleep(60.0)
-            return
+            recovered = self._recover_failed_open(open_cid, side)
+            if recovered is None:
+                return
+            entry_price = recovered
         self._holding_position = (side, entry_price)
         self.log.emit(
             "cycle.opened",
@@ -424,10 +485,17 @@ class VolumeRunner:
                 phase="close",
                 error=str(exc),
                 error_type=type(exc).__name__,
-                hint="MANUAL_RECONCILE_REQUIRED",
             )
-            self.state.halt_reason = "close_failed"
-            return
+            if not self._closed_by_broker():
+                self.log.emit(
+                    "cycle.error", phase="close_unconfirmed", hint="MANUAL_RECONCILE_REQUIRED"
+                )
+                self.state.halt_reason = "close_failed"
+                return
+            # The broker's stop fired before this close.  Its fill price is not
+            # known here, so the P&L is estimated at the stop price.
+            stop_reason = "broker_sl"
+            exit_price, realized_pl_jpy, close_cid = broker_sl, 0.0, None
 
         # P&L: prefer broker-reported realized PnL (OANDA computes net of
         # half-spread cost on both legs). Fall back to mid-price arithmetic

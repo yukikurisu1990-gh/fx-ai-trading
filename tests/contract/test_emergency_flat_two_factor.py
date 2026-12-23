@@ -15,6 +15,13 @@ import pytest
 from fx_ai_trading.ops.two_factor import FixedTwoFactor
 
 
+class _EmptyBroker:
+    """A configured broker account without open positions."""
+
+    def get_positions(self, _account_id: str) -> list:
+        return []
+
+
 @pytest.fixture()
 def notifier_log(tmp_path: Path):
     """Provide a temporary FileNotifier backed by a temp file."""
@@ -31,7 +38,13 @@ def _call_do_emergency_flat(two_factor, notifier_obj, log_file: Path) -> tuple[b
     from scripts.ctl import _do_emergency_flat  # type: ignore[import]
 
     clock = FixedClock(datetime(2026, 1, 1, tzinfo=UTC))
-    result = _do_emergency_flat(two_factor, notifier=notifier_obj, clock=clock)
+    result = _do_emergency_flat(
+        two_factor,
+        notifier=notifier_obj,
+        clock=clock,
+        env={},
+        broker=_EmptyBroker(),
+    )
     entries: list[dict] = []
     if log_file.exists():
         for line in log_file.read_text(encoding="utf-8").splitlines():

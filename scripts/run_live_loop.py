@@ -19,11 +19,14 @@ The OANDA credentials env vars (``OANDA_ACCESS_TOKEN`` / ``OANDA_ACCOUNT_ID``
 
 Safety contract
 ---------------
-- ``OandaBroker(account_type="demo")`` is constructed unconditionally.
-  Even if a future bug widens this, ``OandaBroker.place_order`` calls
-  ``_verify_account_type_or_raise`` before every HTTP request (the 6.18
-  invariant), so live-money trading remains gated by
-  ``expected_account_type`` at the broker layer.
+- ``OandaBroker(account_type="demo")`` is constructed unconditionally, and
+  any ``OANDA_ENVIRONMENT`` other than ``practice`` is refused at startup.
+  ``OandaBroker`` additionally refuses a declared account type that
+  contradicts the API environment, at construction and before every order.
+- Closes are reduce-only and are sent only after the broker's own position
+  has been read.  Every position is closed before NY 17:00 by the tick
+  timer.  If the broker's own SL/TP closed a position first, this runner
+  sends nothing and leaves the DB row open for reconciliation.
 - No ``--confirm-live-trading`` flag is wired here.  That work belongs
   to M13b together with the demo↔live SQL runbook (operations.md Step 9).
 - SIGINT triggers a graceful shutdown after the in-flight tick.  No
@@ -53,7 +56,7 @@ Env (read at startup; CLI flags override):
   DATABASE_URL                  — required.
   OANDA_ACCESS_TOKEN            — required.
   OANDA_ACCOUNT_ID              — required.
-  OANDA_ENVIRONMENT             — 'practice' (default) or 'live'.
+  OANDA_ENVIRONMENT             — 'practice' (default); 'live' is refused.
   LIVE_LOOP_INTERVAL_SECONDS    — default 5.0.
   LIVE_LOOP_INSTRUMENT          — default 'EUR_USD'.
   LIVE_LOOP_MAX_HOLDING_SECONDS — default 86400 (24h).
@@ -73,6 +76,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import create_engine
@@ -85,6 +89,7 @@ from fx_ai_trading.common.clock import Clock, WallClock
 from fx_ai_trading.domain.price_feed import QuoteFeed
 from fx_ai_trading.ops.logging_config import apply_logging_config
 from fx_ai_trading.services.exit_policy import ExitPolicyService
+from fx_ai_trading.services.session_close import SessionClosePolicy
 from fx_ai_trading.services.state_manager import StateManager
 from fx_ai_trading.supervisor.supervisor import Supervisor
 
@@ -102,6 +107,7 @@ _DEFAULT_INTERVAL_SECONDS = 5.0
 _DEFAULT_INSTRUMENT = "EUR_USD"
 _DEFAULT_OANDA_ENVIRONMENT = "practice"
 _DEFAULT_MAX_HOLDING_SECONDS = 86400
+_DEFAULT_SESSION_FLAT_LEAD_MINUTES = 15.0
 
 _ENV_OANDA_ACCESS_TOKEN = "OANDA_ACCESS_TOKEN"
 _ENV_OANDA_ACCOUNT_ID = "OANDA_ACCOUNT_ID"
@@ -123,6 +129,7 @@ class RunnerArgs:
     instrument: str
     max_iterations: int
     max_holding_seconds: int
+    session_flat_lead_minutes: float
     log_dir: Path
     log_filename: str
     log_level: str
@@ -183,6 +190,16 @@ def parse_args(argv: list[str] | None = None) -> RunnerArgs:
         ),
     )
     parser.add_argument(
+        "--session-flat-lead-minutes",
+        dest="session_flat_lead_minutes",
+        type=float,
+        default=_DEFAULT_SESSION_FLAT_LEAD_MINUTES,
+        help=(
+            "Close every position this many minutes before NY 17:00. "
+            f"Default: {_DEFAULT_SESSION_FLAT_LEAD_MINUTES}"
+        ),
+    )
+    parser.add_argument(
         "--log-dir",
         dest="log_dir",
         type=Path,
@@ -225,11 +242,18 @@ def parse_args(argv: list[str] | None = None) -> RunnerArgs:
     if max_holding_seconds <= 0:
         parser.error(f"--max-holding-seconds must be > 0; got {max_holding_seconds!r}")
 
+    flat_lead_minutes = parsed.session_flat_lead_minutes
+    if not 0 < flat_lead_minutes < 24 * 60:
+        parser.error(
+            f"--session-flat-lead-minutes must be > 0 and < 1440; got {flat_lead_minutes!r}"
+        )
+
     return RunnerArgs(
         interval_seconds=interval,
         instrument=instrument,
         max_iterations=parsed.max_iterations,
         max_holding_seconds=max_holding_seconds,
+        session_flat_lead_minutes=flat_lead_minutes,
         log_dir=parsed.log_dir,
         log_filename=parsed.log_filename,
         log_level=parsed.log_level,
@@ -263,6 +287,11 @@ def read_oanda_config_from_env(env: dict[str, str] | None = None) -> OandaConfig
     ]
     if missing:
         raise RuntimeError("run_live_loop: required OANDA env vars missing: " + ", ".join(missing))
+    if environment != _DEFAULT_OANDA_ENVIRONMENT:
+        raise RuntimeError(
+            f"run_live_loop: {_ENV_OANDA_ENVIRONMENT}={environment!r} refused; this runner "
+            f"declares a demo account and only runs against {_DEFAULT_OANDA_ENVIRONMENT!r}"
+        )
 
     return OandaConfig(
         access_token=access_token,
@@ -294,14 +323,14 @@ def build_supervisor_with_live_demo_stack(
     api_client: OandaAPIClient | None = None,
     quote_feed: QuoteFeed | None = None,
     stale_max_age_seconds: float = 60.0,
+    session_flat_lead_minutes: float = _DEFAULT_SESSION_FLAT_LEAD_MINUTES,
 ) -> tuple[Supervisor, QuoteFeed]:
     """Construct a Supervisor wired to the live-demo stack.
 
-    Differs from ``build_supervisor_with_paper_stack`` in exactly one
-    place: the broker is ``OandaBroker(account_type="demo")`` instead
-    of ``PaperBroker``.  Everything else (StateManager, ExitPolicyService,
-    OandaQuoteFeed, attach_exit_gate wiring) is identical so the M9 exit
-    contract is unchanged.
+    Differs from ``build_supervisor_with_paper_stack`` in that the broker
+    is ``OandaBroker(account_type="demo")`` instead of ``PaperBroker``,
+    closes are checked against the broker's positions, and the NY 17:00
+    flat rule is on.
 
     Args:
         oanda: OANDA credentials (also supplies the default ``account_id``).
@@ -316,6 +345,7 @@ def build_supervisor_with_live_demo_stack(
             both are constructed here so we issue exactly one REST
             client per runner.
         quote_feed: Optional pre-built ``QuoteFeed``.
+        session_flat_lead_minutes: How long before NY 17:00 to go flat.
 
     Returns:
         ``(supervisor, feed)`` — feed is returned alongside the
@@ -345,6 +375,10 @@ def build_supervisor_with_live_demo_stack(
     state_manager = StateManager(engine, account_id=effective_account_id, clock=effective_clock)
     exit_policy = ExitPolicyService(max_holding_seconds=max_holding_seconds)
 
+    # No entries are opened here, so the cut-off only has to be a valid value.
+    flat_lead = timedelta(minutes=session_flat_lead_minutes)
+    session_close = SessionClosePolicy(flat_lead=flat_lead, entry_cutoff=flat_lead)
+
     supervisor = Supervisor(clock=effective_clock)
     supervisor.attach_exit_gate(
         broker=broker,
@@ -353,6 +387,8 @@ def build_supervisor_with_live_demo_stack(
         exit_policy=exit_policy,
         quote_feed=feed,
         stale_max_age_seconds=stale_max_age_seconds,
+        session_close_policy=session_close,
+        verify_broker_positions=True,
     )
     supervisor._exit_gate_live_loop_instrument = instrument  # type: ignore[attr-defined]
     return supervisor, feed
@@ -408,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
             instrument=args.instrument,
             engine=engine,
             max_holding_seconds=args.max_holding_seconds,
+            session_flat_lead_minutes=args.session_flat_lead_minutes,
         )
 
         log.info(

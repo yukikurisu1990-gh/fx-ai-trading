@@ -65,9 +65,10 @@ from fx_ai_trading.adapters.instrument_registry import OandaInstrumentRegistry
 from fx_ai_trading.adapters.price_feed.candle_file_bar_feed import CandleFileBarFeed
 from fx_ai_trading.adapters.price_feed.oanda_bar_feed import OandaBarFeed
 from fx_ai_trading.common.clock import Clock, WallClock
+from fx_ai_trading.common.exceptions import AccountTypeMismatchRuntime, ConfigError
 from fx_ai_trading.common.ulid import generate_ulid
 from fx_ai_trading.config.common_keys_context import CommonKeysContext
-from fx_ai_trading.domain.broker import OrderRequest
+from fx_ai_trading.domain.broker import Broker, OrderRequest, OrderResult
 from fx_ai_trading.domain.price_feed import Candle, callable_to_quote_feed
 from fx_ai_trading.domain.risk import Instrument
 from fx_ai_trading.ops.logging_config import apply_logging_config
@@ -75,9 +76,11 @@ from fx_ai_trading.repositories.orders import OrdersRepository
 from fx_ai_trading.services.exit_gate_runner import run_exit_gate
 from fx_ai_trading.services.exit_policy import ExitPolicyService
 from fx_ai_trading.services.feature_service import FeatureService
+from fx_ai_trading.services.jpy_conversion import PriceLookup, quote_to_jpy_rate
 from fx_ai_trading.services.meta_cycle_runner import MetaCycleConfig, run_meta_cycle
 from fx_ai_trading.services.position_sizer import PositionSizerService
 from fx_ai_trading.services.risk_manager import RiskManagerService
+from fx_ai_trading.services.session_close import SessionClosePolicy
 from fx_ai_trading.services.startup_position_check import check_position_integrity
 from fx_ai_trading.services.state_manager import StateManager
 from fx_ai_trading.services.strategies.atr import ATRStrategy
@@ -121,6 +124,13 @@ _DEFAULT_DAILY_DD_PCT = 3.0
 # Phase 9.X-O recommended initial balance (¥300k) and risk per trade (1%).
 _DEFAULT_INITIAL_BALANCE = 300_000.0
 _DEFAULT_RISK_PCT = 1.0
+
+# How long an order the broker does not know may still be in flight.
+_UNKNOWN_ORDER_GRACE = timedelta(seconds=60)
+
+# NY 17:00 flat rule (live bar-feed mode).
+_DEFAULT_SESSION_FLAT_LEAD_MIN = 15
+_DEFAULT_SESSION_ENTRY_CUTOFF_MIN = 60
 
 # MetaDecision adopted_direction → PaperBroker side mapping.
 _DIRECTION_TO_BROKER_SIDE: dict[str, str] = {"buy": "long", "sell": "short"}
@@ -315,20 +325,25 @@ def _open_live_position(
     state_manager: StateManager,
     orders_repo: OrdersRepository,
     orders_context: CommonKeysContext,
-    broker: object,  # OandaBroker — avoids import at module level
+    broker: Broker,
     trading_signal_id: str | None = None,
     tp: float | None = None,
     sl: float | None = None,
+    unresolved: dict[str, tuple[str, datetime]] | None = None,
 ) -> str | None:
     """Execute the 5-step live open sequence using OandaBroker.
 
     Same FSM as _open_paper_position; fill price and broker_order_id
     come from the real OANDA REST response instead of PaperBroker.
 
+    When the reply is lost or inconclusive the order is looked up by client
+    order ID.  If that does not settle it either, the row stays SUBMITTED and
+    the order is added to *unresolved* (order_id -> instrument, first seen).
+
     Returns the order_id (str) on success.  Returns None when:
       - direction is unknown
       - instrument is already open (no pyramiding)
-      - OANDA did not return a filled status
+      - OANDA did not fill the order, or the outcome is unknown
     """
     side = _DIRECTION_TO_BROKER_SIDE.get(direction)
     if side is None:
@@ -360,8 +375,6 @@ def _open_live_position(
     orders_repo.update_status(order_id, "SUBMITTED", orders_context)
 
     # Step 3: OandaBroker fill (real OANDA REST call)
-    from fx_ai_trading.domain.broker import OrderRequest
-
     request = OrderRequest(
         client_order_id=client_order_id,
         account_id=account_id,
@@ -371,12 +384,40 @@ def _open_live_position(
         tp=tp,
         sl=sl,
     )
+    result: OrderResult | None
+    unknown_reason = ""
     try:
         result = broker.place_order(request)
-    except Exception:
-        _log.exception("live_open: place_order raised — order_id=%s", order_id)
+    except AccountTypeMismatchRuntime:
+        # Raised before anything is sent: the order definitely does not exist.
+        _log.exception("live_open: account type mismatch — order_id=%s", order_id)
         orders_repo.update_status(order_id, "FAILED", orders_context)
         return None
+    except Exception as exc:  # noqa: BLE001 — a lost reply is not a failed order
+        _log.exception("live_open: place_order raised — order_id=%s", order_id)
+        result, unknown_reason = None, f"place_order raised {type(exc).__name__}"
+    else:
+        if result.status == "pending" or (result.status == "filled" and result.fill_price is None):
+            result, unknown_reason = None, f"broker answered {result.status!r} without a fill price"
+
+    if result is None:
+        try:
+            result = broker.find_order(client_order_id)
+        except Exception:  # noqa: BLE001
+            _log.exception("live_open: order lookup failed — order_id=%s", order_id)
+        if result is not None and not _is_final(result):
+            result = None
+        if result is None:
+            _log.error(
+                "live_open: outcome unknown (%s) — order_id=%s left SUBMITTED, "
+                "no new entry in %s until it is resolved",
+                unknown_reason,
+                order_id,
+                instrument,
+            )
+            if unresolved is not None:
+                unresolved[order_id] = (instrument, clock.now())
+            return None
 
     if result.status != "filled" or result.fill_price is None:
         _log.error(
@@ -388,29 +429,145 @@ def _open_live_position(
         orders_repo.update_status(order_id, "FAILED", orders_context)
         return None
 
-    # Step 4: FILLED
-    orders_repo.update_status(order_id, "FILLED", orders_context)
+    # Steps 4-5: FILLED, then positions(open) + secondary_sync_outbox
+    _record_live_fill(
+        order_id=order_id,
+        instrument=instrument,
+        direction=direction,
+        result=result,
+        state_manager=state_manager,
+        orders_repo=orders_repo,
+        orders_context=orders_context,
+    )
+    return order_id
 
-    # Step 5: positions(open) + secondary_sync_outbox
+
+def _is_final(result: OrderResult) -> bool:
+    """True when *result* settles the order: filled at a known price, or dead."""
+    if result.status == "filled":
+        return result.fill_price is not None
+    return result.status in ("cancelled", "rejected")
+
+
+def _record_live_fill(
+    *,
+    order_id: str,
+    instrument: str,
+    direction: str,
+    result: OrderResult,
+    state_manager: StateManager,
+    orders_repo: OrdersRepository,
+    orders_context: CommonKeysContext,
+) -> None:
+    """Record a confirmed broker fill, with the units actually filled."""
+    orders_repo.update_status(order_id, "FILLED", orders_context)
     state_manager.on_fill(
         order_id=order_id,
         instrument=instrument,
-        units=size_units,
+        units=result.filled_units,
         avg_price=float(result.fill_price),
     )
-
     _log.info(
         "live_open: position opened",
         extra={
             "instrument": instrument,
             "direction": direction,
-            "size_units": size_units,
+            "size_units": result.filled_units,
             "fill_price": result.fill_price,
             "broker_order_id": result.broker_order_id,
             "order_id": order_id,
         },
     )
-    return order_id
+
+
+def _load_unresolved_orders(
+    *, orders_repo: OrdersRepository, account_id: str, clock: Clock
+) -> dict[str, tuple[str, datetime]]:
+    """SUBMITTED orders left by an earlier run: their outcome was never learned."""
+    unresolved: dict[str, tuple[str, datetime]] = {}
+    for row in orders_repo.list_open_orders():
+        if row["status"] != "SUBMITTED":
+            continue  # PENDING was never sent
+        order = orders_repo.get_by_order_id(row["order_id"])
+        if order is not None and order["account_id"] == account_id:
+            unresolved[row["order_id"]] = (order["instrument"], clock.now())
+            _log.warning(
+                "startup: order %s (%s) has an unknown outcome — entries blocked until resolved",
+                row["order_id"],
+                order["instrument"],
+            )
+    return unresolved
+
+
+def _resolve_unknown_orders(
+    *,
+    broker: Broker,
+    clock: Clock,
+    state_manager: StateManager,
+    orders_repo: OrdersRepository,
+    orders_context: CommonKeysContext,
+    unresolved: dict[str, tuple[str, datetime]],
+) -> None:
+    """Look up every order whose outcome is unknown and settle those now known.
+
+    An order the broker does not know is FAILED only after a grace period: the
+    request may still have been on its way when it was first looked up.
+    A position adopted here has no entry in the TP/SL map; the TP/SL attached
+    at the broker and the time stop govern it.
+    """
+    for order_id, (instrument, first_seen) in list(unresolved.items()):
+        order = orders_repo.get_by_order_id(order_id)
+        client_order_id = order["client_order_id"] if order else None
+        if not client_order_id:
+            _log.error("unknown order %s has no client order id — entries stay blocked", order_id)
+            continue
+        try:
+            result = broker.find_order(client_order_id)
+        except Exception:  # noqa: BLE001 — unknown stays unknown
+            _log.warning("unknown order %s: lookup failed", order_id, exc_info=True)
+            continue
+        if result is None:
+            if clock.now() - first_seen < _UNKNOWN_ORDER_GRACE:
+                continue
+            _log.warning("unknown order %s never reached the broker — FAILED", order_id)
+            orders_repo.update_status(order_id, "FAILED", orders_context)
+        elif not _is_final(result):
+            continue
+        elif result.status == "filled":
+            _record_live_fill(
+                order_id=order_id,
+                instrument=instrument,
+                direction=order["direction"],
+                result=result,
+                state_manager=state_manager,
+                orders_repo=orders_repo,
+                orders_context=orders_context,
+            )
+        else:
+            _log.warning("unknown order %s ended %s — FAILED", order_id, result.status)
+            orders_repo.update_status(order_id, "FAILED", orders_context)
+        del unresolved[order_id]
+
+
+def _live_entry_block_reason(
+    *,
+    broker: Broker,
+    account_id: str,
+    instrument: str,
+    state_manager: StateManager,
+    unresolved: dict[str, tuple[str, datetime]],
+) -> str | None:
+    """Why no real order may be sent for *instrument* now, or None."""
+    if any(inst == instrument for inst, _ in unresolved.values()):
+        return "unknown_order_outcome"
+    try:
+        held = {p.instrument for p in broker.get_positions(account_id)}
+    except Exception:  # noqa: BLE001 — unreadable is not flat
+        _log.exception("live entry: broker positions unreadable")
+        return "broker_positions_unreadable"
+    if instrument in held - set(state_manager.open_instruments()):
+        return "position_unknown_to_db"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -680,9 +837,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=_DEFAULT_DAILY_DD_PCT,
         help=(
-            "Phase 9.X-J daily drawdown brake: halt new entries for the "
-            "remainder of the UTC day if cumulative realized daily loss exceeds "
-            "daily_dd_pct%% of initial_balance. Default 3.0%%."
+            "Phase 9.X-J daily drawdown brake: when today's (UTC) realized P&L "
+            "plus open loss of this account, in JPY, is below -daily_dd_pct%% of "
+            "the opening balance, close all positions and halt new entries for the "
+            "rest of the UTC day. If it cannot be computed, new entries are "
+            "blocked. Default 3.0%%."
+        ),
+    )
+    p.add_argument(
+        "--session-flat-lead-minutes",
+        type=float,
+        default=_DEFAULT_SESSION_FLAT_LEAD_MIN,
+        metavar="MIN",
+        help=(
+            "Close all positions this many minutes before 17:00 New York time "
+            "(DST-aware, Mon-Fri). Live bar-feed mode only. Default 15."
+        ),
+    )
+    p.add_argument(
+        "--session-entry-cutoff-minutes",
+        type=float,
+        default=_DEFAULT_SESSION_ENTRY_CUTOFF_MIN,
+        metavar="MIN",
+        help=(
+            "Open no new position in the last MIN minutes before 17:00 New York "
+            "time; at least --session-flat-lead-minutes. Default 60."
         ),
     )
     p.add_argument(
@@ -722,6 +901,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "(paper simulation)."
         ),
     )
+    p.add_argument(
+        "--allow-unverified-model",
+        action="store_true",
+        default=False,
+        help=(
+            "Paper only: load an LGBM model whose manifest lacks the feature "
+            "version or provenance, or was trained on another feature version. "
+            "Refused with --live-execution."
+        ),
+    )
     args = p.parse_args(argv)
     if args.top_k < 1:
         p.error(f"--top-k must be >= 1 (got {args.top_k})")
@@ -739,6 +928,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error(f"--max-open-positions must be >= 1, got {args.max_open_positions}")
     if args.live_execution and args.replay_candles is not None:
         p.error("--live-execution requires live bar-feed mode (incompatible with --replay-candles)")
+    if args.live_execution and args.allow_unverified_model:
+        p.error("--allow-unverified-model is paper-only (incompatible with --live-execution)")
+    try:
+        args.session_policy = SessionClosePolicy(
+            flat_lead=timedelta(minutes=args.session_flat_lead_minutes),
+            entry_cutoff=timedelta(minutes=args.session_entry_cutoff_minutes),
+        )
+    except (ConfigError, ValueError, OverflowError) as exc:
+        p.error(str(exc))
     # Must mirror feature_service._VALID_GROUPS. "moments" was scoped during
     # J-4 plumbing but never wired into FeatureService — leave it out so a
     # typo doesn't reach runtime.
@@ -856,43 +1054,227 @@ def _fetch_spread_pips(
 class _DailyDrawdownBrake:
     """Intraday drawdown circuit breaker (Phase 9.X-J GO lever).
 
-    Queries close_events for today's total realized loss.  Halts new entries
-    for the remainder of the UTC day when cumulative daily loss exceeds
-    dd_pct% of opening_balance.
+    Compares one account's P&L of the current UTC day — realized P&L plus the
+    loss on open positions, in JPY — with -dd_pct% of opening_balance.  Open
+    profit is not counted, because it can still vanish.
 
-    On DB query error the brake falls through safely (not engaged).
+    Once engaged it stays engaged for that UTC day, so flattening the account
+    or a recovering price cannot release it.
     """
 
     def __init__(self, opening_balance: float, dd_pct: float) -> None:
         self._threshold = opening_balance * dd_pct / 100.0
         self._opening_balance = opening_balance
+        self._engaged_on: date | None = None
 
-    def is_engaged(self, engine: Engine, today: date) -> bool:
-        try:
-            with engine.connect() as conn:
-                row = conn.execute(
-                    text(
-                        "SELECT COALESCE(SUM(pnl_realized), 0.0) "
-                        "FROM close_events "
-                        "WHERE DATE(closed_at AT TIME ZONE 'UTC') = :today "
-                        "  AND pnl_realized < 0"
-                    ),
-                    {"today": str(today)},
-                ).one()
-            daily_loss = float(row[0])
-        except Exception:
-            _log.debug("daily DD brake: DB query failed — brake not engaged")
-            return False
-        if daily_loss < -self._threshold:
+    def check(
+        self,
+        *,
+        engine: Engine,
+        account_id: str,
+        now: datetime,
+        open_pnl_jpy: float | None,
+        price_of: PriceLookup,
+    ) -> str:
+        """Return ``"ok"``, ``"engaged"`` or ``"unknown"``.
+
+        *open_pnl_jpy* None means the open P&L is unknown.  "unknown" must
+        block new entries but is no reason to close anything.
+        """
+        today = now.astimezone(UTC).date()
+        if self._engaged_on == today:
+            return "engaged"
+        realized = self._realized_jpy(engine, account_id, today, price_of)
+        if realized is None or open_pnl_jpy is None:
             _log.warning(
-                "daily DD brake engaged: daily_loss=%.2f exceeds threshold=%.2f (%.1f%% of %.2f)",
-                daily_loss,
-                -self._threshold,
-                -daily_loss / self._opening_balance * 100,
+                "daily DD brake: daily P&L unknown (realized=%s open=%s) — no new entries",
+                realized,
+                open_pnl_jpy,
+            )
+            return "unknown"
+        daily_pnl = realized + min(0.0, open_pnl_jpy)
+        # `not >=` so that a NaN counts as a breach, not as fine.
+        if not daily_pnl >= -self._threshold:
+            _log.warning(
+                "daily DD brake engaged: daily_pnl=%.2f JPY is below -%.2f (%.1f%% of %.2f)",
+                daily_pnl,
+                self._threshold,
+                -daily_pnl / self._opening_balance * 100,
                 self._opening_balance,
             )
-            return True
-        return False
+            self._engaged_on = today
+            return "engaged"
+        return "ok"
+
+    @staticmethod
+    def _realized_jpy(
+        engine: Engine, account_id: str, day: date, price_of: PriceLookup
+    ) -> float | None:
+        """Realized P&L of *day* in JPY, or None when any part of it is unknown.
+
+        close_events.pnl_realized is in the pair's quote currency; it is
+        converted at the current rate because no rate is stored with it.
+        """
+        start = datetime(day.year, day.month, day.day, tzinfo=UTC)
+        try:
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT o.instrument, ce.pnl_realized FROM close_events ce "
+                        "INNER JOIN orders o ON ce.order_id = o.order_id "
+                        "WHERE o.account_id = :account_id "
+                        "  AND ce.closed_at >= :day_start AND ce.closed_at < :day_end"
+                    ),
+                    {
+                        "account_id": account_id,
+                        "day_start": start.isoformat(),
+                        "day_end": (start + timedelta(days=1)).isoformat(),
+                    },
+                ).fetchall()
+        except Exception:  # noqa: BLE001 — unknown, and the caller fails closed
+            _log.exception("daily DD brake: DB query failed")
+            return None
+        total = 0.0
+        for instrument, pnl in rows:
+            rate = quote_to_jpy_rate(instrument, price_of)
+            if pnl is None or rate is None:
+                _log.warning("daily DD brake: %s close has pnl=%s rate=%s", instrument, pnl, rate)
+                return None
+            total += float(pnl) * rate
+        return total
+
+
+def _open_pnl_jpy(state_manager: StateManager, price_of: PriceLookup) -> float | None:
+    """Open P&L of the DB positions in JPY, or None when a price is missing."""
+    total = 0.0
+    for pos in state_manager.open_position_details():
+        price = price_of(pos.instrument)
+        rate = quote_to_jpy_rate(pos.instrument, price_of)
+        if price is None or rate is None:
+            return None
+        sign = 1 if pos.side == "long" else -1
+        total += (price - pos.avg_price) * pos.units * sign * rate
+    return total
+
+
+def _broker_open_pnl_jpy(broker: Broker, account_id: str) -> float | None:
+    """Open P&L as the broker reports it (account currency), or None."""
+    try:
+        return sum(p.unrealized_pl for p in broker.get_positions(account_id))
+    except Exception:  # noqa: BLE001 — unknown, and the brake fails closed
+        _log.exception("daily DD brake: broker positions unreadable")
+        return None
+
+
+def _price_lookup(
+    history: dict[str, deque], client: OandaAPIClient | None, account_id: str
+) -> PriceLookup:
+    """Prices for one pass: live mid when *client* is given, else last bar close.
+
+    Each instrument is asked for at most once, so every decision of one pass
+    sees the same price.  None when an instrument has no price of its own.
+    """
+    cache: dict[str, float | None] = {}
+
+    def price_of(instrument: str) -> float | None:
+        if client is None:
+            return _last_close(history, instrument)
+        if instrument not in cache:
+            cache[instrument] = _fetch_live_quote(client, account_id, instrument)[1]
+        return cache[instrument]
+
+    return price_of
+
+
+def _last_close(history: dict[str, deque], instrument: str) -> float | None:
+    buf = history.get(instrument)
+    return buf[-1].close if buf else None
+
+
+def _run_exit_pass(
+    *,
+    engine: Engine,
+    account_id: str,
+    clock: Clock,
+    now: datetime,
+    state_manager: StateManager,
+    orders_repo: OrdersRepository,
+    orders_context: CommonKeysContext,
+    exit_policy: ExitPolicyService,
+    price_of: PriceLookup,
+    tpsl_map: dict[str, tuple[float | None, float | None]],
+    dd_brake: _DailyDrawdownBrake,
+    session_policy: SessionClosePolicy | None,
+    broker: Broker | None,
+    unresolved: dict[str, tuple[str, datetime]],
+) -> bool:
+    """Settle unknown orders, apply the daily loss brake and run the exit gate.
+
+    Runs on every bar and, in live mode, on a timer between bars.
+    *broker* is the real broker, or None for paper closes.  *now* only selects
+    the brake's UTC day (replay passes the bar time).
+
+    Returns whether the daily loss brake permits new entries.
+    """
+
+    def price(instrument: str) -> float:
+        value = price_of(instrument)
+        if value is None:
+            raise LookupError(f"no price for {instrument}")
+        return value
+
+    if broker is not None:
+        _resolve_unknown_orders(
+            broker=broker,
+            clock=clock,
+            state_manager=state_manager,
+            orders_repo=orders_repo,
+            orders_context=orders_context,
+            unresolved=unresolved,
+        )
+        # Mark positions OANDA has already auto-closed via takeProfitOnFill /
+        # stopLossOnFill, so they are not closed a second time below.
+        _reconcile_broker_closes(
+            broker=broker,
+            account_id=account_id,
+            state_manager=state_manager,
+            price_fn=price,
+            tpsl_map=tpsl_map,
+        )
+        open_pnl = _broker_open_pnl_jpy(broker, account_id)
+    else:
+        open_pnl = _open_pnl_jpy(state_manager, price_of)
+
+    brake = dd_brake.check(
+        engine=engine,
+        account_id=account_id,
+        now=now,
+        open_pnl_jpy=open_pnl,
+        price_of=price_of,
+    )
+    # Nothing can fill while the market is closed; the flatten waits.
+    flatten = brake == "engaged" and (
+        session_policy is None or session_policy.market_open(clock.now())
+    )
+    results = run_exit_gate(
+        broker=broker
+        or PaperBroker(account_type="demo", quote_feed=callable_to_quote_feed(price, clock=clock)),
+        account_id=account_id,
+        clock=clock,
+        state_manager=state_manager,
+        exit_policy=exit_policy,
+        quote_feed=price,
+        tp=None,
+        sl=None,
+        per_position_tpsl=tpsl_map,
+        context={"emergency_stop": True} if flatten else None,
+        session_close_policy=session_policy,
+        verify_broker_positions=broker is not None,
+    )
+    for res in results:
+        if res.outcome == "closed":
+            tpsl_map.pop(res.order_id, None)
+    return brake == "ok"
 
 
 def _reconcile_broker_closes(
@@ -910,7 +1292,7 @@ def _reconcile_broker_closes(
     still holds it as open.  This function detects that discrepancy and
     calls on_close() so DB state stays consistent.
 
-    Called in live mode only, before run_exit_gate each bar.
+    Called in live-execution mode only, before run_exit_gate on each pass.
     """
     sm_positions = state_manager.open_position_details()
     if not sm_positions:
@@ -933,8 +1315,10 @@ def _reconcile_broker_closes(
 
         try:
             current_price = price_fn(pos.instrument)  # type: ignore[operator]
-        except Exception:
-            current_price = pos.avg_price
+        except Exception:  # noqa: BLE001
+            # Booking the entry price would hide the loss from the daily brake.
+            _log.warning("reconcile: no price for %s — retried next pass", pos.instrument)
+            continue
 
         # Determine reason first, then assign fill_price.
         # When OANDA executes a takeProfitOnFill / stopLossOnFill order it
@@ -981,22 +1365,20 @@ def _compute_position_size(
     max_units: int,
     max_leverage: float,
     bar_close: float,
+    price_of: PriceLookup = lambda _instrument: None,
 ) -> tuple[int, str | None]:
     """Compute risk-sized position with clip cap and leverage-aware margin check.
 
     Returns (size_units, skip_reason). size_units=0 means skip this trade.
 
     Steps:
-      1. ATR-based SL in JPY/unit → risk-% formula (pip-value-corrected)
+      1. ATR-based SL in JPY/unit → risk-% formula
       2. Clip cap: min(computed, max_units)
       3. Leverage cap: max units such that margin ≤ 50 % of balance
 
-    Pip-value correction:
-      For JPY-quoted pairs (e.g. USD_JPY): ATR is already in JPY, so
-        sl_value_jpy_per_unit = ATR.
-      For non-JPY pairs (e.g. EUR_USD): ATR is in USD; we multiply by the
-        current USD/JPY close fetched from the features dict.
-      Fallback (no USD_JPY data): old simplified formula (ATR / pip_size).
+    ATR and price are in the pair's quote currency and the balance is in JPY,
+    so both are multiplied by that currency's own JPY rate, looked up through
+    *price_of*.  Without a rate the trade is skipped ("NoJpyRate").
     """
     feat = features.get(inst)
     if feat is None:
@@ -1006,33 +1388,17 @@ def _compute_position_size(
         return 0, "NoATR"
     pip = _PIP_SIZE.get(inst, 0.0001)
 
-    # --- pip-value-corrected SL distance in JPY per unit ---
-    quote_ccy = inst.split("_")[1] if "_" in inst else ""
-    if quote_ccy == "JPY":
-        # ATR is quoted in JPY; each unit moves ATR JPY at SL.
-        sl_value_jpy = atr
-    else:
-        # ATR is in the quote currency (e.g., USD for EUR/USD).
-        # Multiply by USDJPY close to get JPY equivalent.
-        usdjpy_feat = features.get("USD_JPY")
-        usdjpy_close = usdjpy_feat.sampled_features.get("last_close") if usdjpy_feat else None
-        if usdjpy_close and usdjpy_close > 0:
-            sl_value_jpy = atr * usdjpy_close
-        else:
-            # USD_JPY feature unavailable.  Using atr / pip (= pip count)
-            # would implicitly assume USDJPY=1.0 and oversize by ~150×.
-            # Use a conservative approximate rate instead.
-            _log.warning(
-                "_compute_position_size: USD_JPY feature missing for %s "
-                "— falling back to USDJPY≈150 approximation",
-                inst,
-            )
-            sl_value_jpy = atr * 150.0
+    rate = quote_to_jpy_rate(inst, price_of)
+    if rate is None:
+        _log.warning("_compute_position_size: no JPY rate for the quote currency of %s", inst)
+        return 0, "NoJpyRate"
+    sl_value_jpy = atr * rate
+    quote_ccy = inst.split("_")[1]
 
     instrument_ref = Instrument(
         instrument=inst,
         base_currency=inst[:3],
-        quote_currency=quote_ccy or "???",
+        quote_currency=quote_ccy,
         pip_location=-4 if pip == 0.0001 else -2,
         min_trade_units=1,
     )
@@ -1056,9 +1422,9 @@ def _compute_position_size(
         size_units = max_units
 
     # Leverage cap (Phase 9.X-N): margin ≤ 50 % of balance.
-    # max_units_leverage = balance × 0.5 × leverage / price
+    # max_units_leverage = balance × 0.5 × leverage / price in JPY
     if bar_close > 0 and max_leverage > 0:
-        max_units_leverage = int(initial_balance * 0.5 * max_leverage / bar_close)
+        max_units_leverage = int(initial_balance * 0.5 * max_leverage / (bar_close * rate))
         if max_units_leverage < 1:
             return 0, "InsufficientMargin"
         if size_units > max_units_leverage:
@@ -1441,7 +1807,7 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
             BollingerStrategy(strategy_id="bollinger"),
         ]
     else:
-        lgbm = LGBMStrategy(strategy_id="lgbm")
+        lgbm = LGBMStrategy(strategy_id="lgbm", allow_unverified_model=args.allow_unverified_model)
         try:
             lgbm.register_models(engine)
         except Exception:
@@ -1479,21 +1845,6 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
         if "mtf" in enable_groups:
             _load_ext_mtf(oanda_client, active_instruments, feature_service)
 
-    # Build BarFeed.
-    if is_live:
-        assert oanda_client is not None
-        bar_feed: object = OandaBarFeed(
-            oanda_client,
-            instrument=reference_instrument,
-            granularity=args.granularity,
-        )
-    else:
-        bar_feed = CandleFileBarFeed(
-            path=args.replay_candles,
-            instrument=reference_instrument,
-            granularity=args.granularity,
-        )
-
     # Phase 9.X-K: instantiate daily DD brake (J-2 lever).
     # In live mode, calibrate to the actual OANDA balance fetched at startup.
     # In paper/replay mode, fall back to --initial-balance.
@@ -1529,7 +1880,7 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
 
     # Live execution broker (OandaBroker) — built only when --live-execution is set.
     # In paper/replay mode oanda_exec_broker is None; positions open via PaperBroker.
-    oanda_exec_broker: object | None = None
+    oanda_exec_broker: Broker | None = None
     if args.live_execution:
         assert oanda_client is not None, "--live-execution requires live mode (no --replay-candles)"
         from fx_ai_trading.adapters.broker.oanda import OandaBroker
@@ -1549,7 +1900,7 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
     # In paper/replay mode: broker_instruments=None (no live broker to query).
     _broker_instruments: frozenset[str] | None = None
     if oanda_exec_broker is not None:
-        _raw_positions = oanda_exec_broker.get_positions(account_id)  # type: ignore[union-attr]
+        _raw_positions = oanda_exec_broker.get_positions(account_id)
         _broker_instruments = frozenset(p.instrument for p in _raw_positions)
     check_position_integrity(
         open_db_instruments=state_manager.open_instruments(),
@@ -1570,8 +1921,6 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
     _log.info("accounts: upserted %s", account_id)
 
     # Exit gate: time-based policy (B-2 horizon = 20 bars × granularity).
-    # TP/SL price-based exit is deferred — current_price awareness requires
-    # storing entry-price TP/SL levels in the orders table (Phase 9.X-K+1).
     _gran_min = _granularity_minutes(args.granularity)
     max_holding_secs = args.max_holding_bars * _gran_min * 60
     exit_policy = ExitPolicyService(max_holding_seconds=max_holding_secs)
@@ -1591,6 +1940,60 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
     # Per-position TP/SL price map keyed by order_id.
     # Populated at open time from B-2 ATR multipliers; consumed by run_exit_gate.
     _tpsl_map: dict[str, tuple[float | None, float | None]] = {}
+
+    # Real orders whose outcome is unknown (order_id -> instrument, first seen).
+    unresolved: dict[str, tuple[str, datetime]] = {}
+    if oanda_exec_broker is not None:
+        unresolved = _load_unresolved_orders(
+            orders_repo=orders_repo, account_id=account_id, clock=clock
+        )
+
+    # NY 17:00 flat rule.  Not in replay: positions there carry wall-clock
+    # open times, which say nothing about the replayed session.
+    session_policy: SessionClosePolicy | None = args.session_policy if is_live else None
+
+    def _exit_pass(price_of: PriceLookup, now: datetime) -> bool:
+        """Run one exit pass; True only if new entries are permitted."""
+        try:
+            return _run_exit_pass(
+                engine=engine,
+                account_id=account_id,
+                clock=clock,
+                now=now,
+                state_manager=state_manager,
+                orders_repo=orders_repo,
+                orders_context=orders_context,
+                exit_policy=exit_policy,
+                price_of=price_of,
+                tpsl_map=_tpsl_map,
+                dd_brake=dd_brake,
+                session_policy=session_policy,
+                broker=oanda_exec_broker,
+                unresolved=unresolved,
+            )
+        except Exception:
+            _log.exception("exit pass failed — retried on the next pass, no new entries")
+            return False
+
+    # Build BarFeed.
+    if is_live:
+        assert oanda_client is not None
+        # on_idle keeps exits running on a timer when no new bar arrives.
+        bar_feed: object = OandaBarFeed(
+            oanda_client,
+            instrument=reference_instrument,
+            granularity=args.granularity,
+            clock=clock,
+            on_idle=lambda: _exit_pass(
+                _price_lookup(history, oanda_client, account_id), clock.now()
+            ),
+        )
+    else:
+        bar_feed = CandleFileBarFeed(
+            path=args.replay_candles,
+            instrument=reference_instrument,
+            granularity=args.granularity,
+        )
 
     try:
         from fx_ai_trading.adapters.price_feed.oanda_bar_feed import _parse_oanda_time
@@ -1651,50 +2054,10 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
                     except Exception:
                         _log.debug("bar refresh failed for %s — using cached history", inst)
 
-            # --- Exit gate (runs before open decision — exit-before-entry) ---
-            # Evaluates all open positions against ExitPolicyService and closes
-            # those where max_holding_time fires.  TP/SL price levels are
-            # deferred (requires per-position storage of entry TP/SL).
-            # Uses per-instrument latest bar close as the current price.
-            def _bar_price(inst: str, _hist: dict = history, _bar=bar) -> float:
-                buf = _hist.get(inst)
-                return buf[-1].close if buf else _bar.close
-
-            try:
-                # Live mode: use OandaBroker to actually send the close order
-                # to OANDA and get the real fill price for PnL.
-                # Paper mode: give PaperBroker a per-instrument quote_feed so
-                # the fill price is instrument-specific (not the reference bar.close).
-                if oanda_exec_broker is not None:
-                    close_broker: object = oanda_exec_broker
-                    # Reconcile: mark positions OANDA has already auto-closed
-                    # via takeProfitOnFill / stopLossOnFill before running the
-                    # exit gate so we don't try to close them a second time.
-                    _reconcile_broker_closes(
-                        broker=oanda_exec_broker,
-                        account_id=account_id,
-                        state_manager=state_manager,
-                        price_fn=_bar_price,
-                        tpsl_map=_tpsl_map,
-                    )
-                else:
-                    close_broker = PaperBroker(
-                        account_type="demo",
-                        quote_feed=callable_to_quote_feed(_bar_price, clock=clock),
-                    )
-                run_exit_gate(
-                    broker=close_broker,
-                    account_id=account_id,
-                    clock=clock,
-                    state_manager=state_manager,
-                    exit_policy=exit_policy,
-                    quote_feed=_bar_price,
-                    tp=None,
-                    sl=None,
-                    per_position_tpsl=_tpsl_map,
-                )
-            except Exception:
-                _log.exception("run_exit_gate failed — open positions not evaluated this bar")
+            # --- Exit pass (runs before open decision — exit-before-entry) ---
+            # In replay the brake's day follows the bars, not the wall clock.
+            price_of = _price_lookup(history, oanda_client, account_id)
+            entries_permitted = _exit_pass(price_of, clock.now() if is_live else bar.time_utc)
 
             cycle_id = generate_ulid()
 
@@ -1775,7 +2138,10 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
             if meta_result.adopted and not args.dry_run:
                 inst = meta_result.adopted_instrument
                 # Use the adopted instrument's latest bar close, not the reference bar.
-                inst_close = _bar_price(inst or "")
+                inst_close = _last_close(history, inst or "")
+                if inst_close is None:
+                    _log.warning("no bar close for %s — trade skipped", inst)
+                    continue
                 # Live-quote gate (live mode only — replay has no real-time quotes).
                 # A single get_pricing call populates both the spread gate and the
                 # sudden-move (急変) guard; skipping if either threshold is breached.
@@ -1822,12 +2188,16 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
                             )
                             continue
 
-                # Phase 9.X-J: daily DD brake — halt entries when today's
-                # realized loss exceeds dd_pct% of opening balance.
-                today_utc = bar.time_utc.date()
-                if dd_brake.is_engaged(engine, today_utc):
+                # Phase 9.X-J: daily DD brake, as evaluated by this bar's exit pass.
+                if not entries_permitted:
                     _log.info(
                         "daily_dd_brake: trade skipped",
+                        extra={"instrument": inst, "bar_time": bar.time_utc.isoformat()},
+                    )
+                    continue
+                if session_policy is not None and not session_policy.entries_allowed(clock.now()):
+                    _log.info(
+                        "session_entry_cutoff: trade skipped",
                         extra={"instrument": inst, "bar_time": bar.time_utc.isoformat()},
                     )
                     continue
@@ -1860,6 +2230,7 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
                     max_units=args.max_units,
                     max_leverage=args.max_leverage,
                     bar_close=inst_close,
+                    price_of=price_of,
                 )
                 if size_units == 0:
                     _log.info(
@@ -1918,6 +2289,19 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
                 _price_dp = 3 if (inst or "").endswith("_JPY") else 5
 
                 if oanda_exec_broker is not None:
+                    block_reason = _live_entry_block_reason(
+                        broker=oanda_exec_broker,
+                        account_id=account_id,
+                        instrument=inst or "",
+                        state_manager=state_manager,
+                        unresolved=unresolved,
+                    )
+                    if block_reason is not None:
+                        _log.warning(
+                            "live_entry_blocked: trade skipped",
+                            extra={"instrument": inst, "reason": block_reason},
+                        )
+                        continue
                     # Pre-fill PROTECTIVE tp/sl for OANDA takeProfitOnFill /
                     # stopLossOnFill (server-side crash protection if this
                     # loop dies).  The real fill price is unknowable before a
@@ -1948,6 +2332,7 @@ def run(args: argparse.Namespace, *, env: dict[str, str] | None = None) -> int:
                         trading_signal_id=meta_result.trading_signal_id,
                         tp=_prot_tp,
                         sl=_prot_sl,
+                        unresolved=unresolved,
                     )
                 else:
                     opened_order_id = _open_paper_position(

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from fx_ai_trading.domain.broker import Broker
     from fx_ai_trading.services.exit_gate_runner import ExitGateRunResult
     from fx_ai_trading.services.exit_policy import ExitPolicyService
+    from fx_ai_trading.services.session_close import SessionClosePolicy
     from fx_ai_trading.services.state_manager import StateManager
 
 _log = logging.getLogger(__name__)
@@ -60,6 +61,8 @@ class _ExitGateAttachment:
     sl: float | None
     context: dict[str, Any] | None
     stale_max_age_seconds: float = 60.0
+    session_close_policy: SessionClosePolicy | None = None
+    verify_broker_positions: bool = False
 
 
 class Supervisor:
@@ -243,6 +246,8 @@ class Supervisor:
         sl: float | None = None,
         context: dict[str, Any] | None = None,
         stale_max_age_seconds: float = 60.0,
+        session_close_policy: SessionClosePolicy | None = None,
+        verify_broker_positions: bool = False,
     ) -> None:
         """Bind the dependencies needed by ``run_exit_gate_tick``.
 
@@ -274,8 +279,9 @@ class Supervisor:
             state_manager: Authoritative open-positions source.
             exit_policy: Configured ExitPolicyService.
             quote_feed: ``QuoteFeed`` or legacy ``Callable[[str], float]``.
-            tp, sl, context: Forwarded to ``run_exit_gate`` unchanged
-                each tick.
+            tp, sl, context, session_close_policy,
+                verify_broker_positions: Forwarded to ``run_exit_gate``
+                unchanged each tick.
         """
         qf: QuoteFeed = (
             quote_feed
@@ -292,6 +298,8 @@ class Supervisor:
             sl=sl,
             context=context,
             stale_max_age_seconds=stale_max_age_seconds,
+            session_close_policy=session_close_policy,
+            verify_broker_positions=verify_broker_positions,
         )
 
     def run_exit_gate_tick(self) -> list[ExitGateRunResult]:
@@ -330,6 +338,8 @@ class Supervisor:
             context=cfg.context,
             supervisor=self,
             stale_max_age_seconds=cfg.stale_max_age_seconds,
+            session_close_policy=cfg.session_close_policy,
+            verify_broker_positions=cfg.verify_broker_positions,
         )
 
     # ------------------------------------------------------------------

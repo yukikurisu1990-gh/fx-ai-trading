@@ -19,6 +19,7 @@ FileNotifier event are unchanged and covered by
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ import pytest
 
 from fx_ai_trading.adapters.notifier.file import FileNotifier
 from fx_ai_trading.common.clock import FixedClock
+from fx_ai_trading.domain.broker import BrokerPosition, OrderRequest, OrderResult
 from fx_ai_trading.ops.two_factor import FixedTwoFactor
 from fx_ai_trading.supervisor.safe_stop_journal import SafeStopJournal
 
@@ -52,6 +54,51 @@ class _FakeProcessManager:
     def stop(self) -> bool:
         self.stop_calls += 1
         return self._stop_returns
+
+
+class _FakeBroker:
+    """Broker double holding real positions; *closes* scripts each close order.
+
+    A scripted value is an exception to raise, or the number of units filled
+    (default: all of them).  *lost* fills the order but loses the reply.
+    """
+
+    def __init__(self, held=(), *, closes=None, lost=False, unreadable=False) -> None:
+        self.held = {(p.instrument, p.side): p for p in held}
+        self.closes = closes or {}
+        self.lost = lost
+        self.unreadable = unreadable
+        self.requests: list[OrderRequest] = []
+        self.results: dict[str, OrderResult] = {}
+
+    def get_positions(self, _account_id: str) -> list[BrokerPosition]:
+        if self.unreadable:
+            raise ConnectionError("broker down")
+        return list(self.held.values())
+
+    def place_order(self, request: OrderRequest) -> OrderResult:
+        self.requests.append(request)
+        scripted = self.closes.get(request.instrument, request.size_units)
+        if isinstance(scripted, Exception):
+            raise scripted
+        key = (request.instrument, "long" if request.side == "short" else "short")
+        left = self.held[key].units - scripted
+        if left:
+            self.held[key] = dataclasses.replace(self.held[key], units=left)
+        else:
+            del self.held[key]
+        result = OrderResult(request.client_order_id, "bk", "filled", scripted, 1.20)
+        self.results[request.client_order_id] = result
+        if self.lost:
+            raise TimeoutError("reply lost")
+        return result
+
+    def find_order(self, client_order_id: str) -> OrderResult | None:
+        return self.results.get(client_order_id)
+
+
+def _held(instrument: str, side: str = "long", units: int = 1000) -> BrokerPosition:
+    return BrokerPosition(instrument, side, units, 1.10, 0.0)
 
 
 # --- fixtures ----------------------------------------------------------------
@@ -84,6 +131,8 @@ def _invoke(
         clock=FixedClock(_FIXED_AT),
         journal=journal_obj,
         process_manager=process_manager,
+        env={},
+        broker=_FakeBroker(),
     )
 
 
@@ -222,7 +271,7 @@ class TestExistingNotifierBehaviourPreserved:
         assert entry["severity"] == "critical"
 
 
-# --- G-2 fix: _do_emergency_flat_positions closes open paper positions --------
+# --- the flat itself: broker positions are the truth, the DB follows fills ----
 
 _DDL_POSITIONS = """
 CREATE TABLE positions (
@@ -274,10 +323,10 @@ CREATE TABLE orders (order_id TEXT PRIMARY KEY, direction TEXT NOT NULL)
 """
 
 
-def _make_db_engine():
+def _make_db_engine(url: str = "sqlite:///:memory:"):
     from sqlalchemy import create_engine, text
 
-    eng = create_engine("sqlite:///:memory:")
+    eng = create_engine(url)
     with eng.begin() as conn:
         conn.execute(text(_DDL_POSITIONS))
         conn.execute(text(_DDL_CLOSE_EVENTS))
@@ -311,145 +360,120 @@ def _seed_open_position(engine, *, order_id: str, instrument: str, account_id: s
 
 
 class TestEmergencyFlatPositions:
-    """G-2 fix: _do_emergency_flat_positions closes open paper positions."""
+    """The flat acts on the broker; a DB close needs a confirmed fill."""
 
-    def _close_events(self, engine):
+    @pytest.fixture()
+    def db(self, tmp_path: Path):
+        url = f"sqlite:///{tmp_path / 'flat.db'}"
+        engine = _make_db_engine(url)
+        _seed_open_position(engine, order_id="o1", instrument="EUR_USD")
+        _seed_open_position(engine, order_id="o2", instrument="USD_JPY")
+        return engine, url
+
+    def _flat(self, broker, url: str, tmp_path: Path, env=None) -> bool:
+        from scripts.ctl import _do_emergency_flat  # type: ignore[import]
+
+        return _do_emergency_flat(
+            FixedTwoFactor(True),
+            notifier=FileNotifier(log_path=tmp_path / "n.jsonl"),
+            clock=FixedClock(_FIXED_AT),
+            journal=SafeStopJournal(journal_path=tmp_path / "j.jsonl"),
+            process_manager=_FakeProcessManager(running=False),
+            env={"OANDA_ACCOUNT_ID": "acc-1", "DATABASE_URL": url, **(env or {})},
+            broker=broker,
+        )
+
+    def _closed(self, engine) -> dict[str, tuple[str, float]]:
         from sqlalchemy import text
 
         with engine.connect() as conn:
-            return conn.execute(text("SELECT * FROM close_events")).fetchall()
+            rows = conn.execute(text("SELECT * FROM close_events")).fetchall()
+        return {r.order_id: (r.primary_reason_code, float(r.pnl_realized)) for r in rows}
 
-    def test_closes_single_open_position(self) -> None:
-        from scripts.ctl import _do_emergency_flat_positions  # type: ignore[import]
+    def test_closes_what_the_broker_holds_and_records_the_fill(self, db, tmp_path) -> None:
+        engine, url = db
+        # GBP_USD is unknown to the DB and must be closed all the same.
+        broker = _FakeBroker([_held("EUR_USD"), _held("USD_JPY"), _held("GBP_USD", "short", 7)])
+        assert self._flat(broker, url, tmp_path) is True
+        assert [(r.instrument, r.side, r.size_units, r.reduce_only) for r in broker.requests] == [
+            ("EUR_USD", "short", 1000, True),
+            ("USD_JPY", "short", 1000, True),
+            ("GBP_USD", "long", 7, True),
+        ]
+        closed = self._closed(engine)
+        assert closed["o1"] == ("emergency_stop", pytest.approx(100.0))
+        assert set(closed) == {"o1", "o2"}
 
-        engine = _make_db_engine()
-        _seed_open_position(engine, order_id="o1", instrument="EUR_USD")
+    @pytest.mark.parametrize(
+        "env",
+        [
+            {},
+            {"OANDA_ACCESS_TOKEN": "tok"},
+            {"OANDA_ACCESS_TOKEN": "tok", "OANDA_ENVIRONMENT": "sandbox"},
+        ],
+    )
+    def test_without_a_usable_broker_it_refuses(self, db, tmp_path, capsys, env) -> None:
+        engine, url = db
+        assert self._flat(None, url, tmp_path, env) is False
+        assert "NO POSITION WAS CLOSED" in capsys.readouterr().err
+        assert self._closed(engine) == {}
 
-        count = _do_emergency_flat_positions(
-            account_id="acc-1",
-            engine=engine,
-            clock=FixedClock(_FIXED_AT),
-        )
+    @pytest.mark.parametrize("failure", [ConnectionError("down"), 400])
+    def test_unconfirmed_close_stays_open_and_is_reported(
+        self, db, tmp_path, capsys, failure
+    ) -> None:
+        engine, url = db
+        broker = _FakeBroker([_held("EUR_USD"), _held("USD_JPY")], closes={"EUR_USD": failure})
+        assert self._flat(broker, url, tmp_path) is False
+        assert "STILL OPEN: EUR_USD long" in capsys.readouterr().err
+        assert set(self._closed(engine)) == {"o2"}
 
-        assert count == 1
-        assert len(self._close_events(engine)) == 1
-        ce = self._close_events(engine)[0]
-        assert ce.primary_reason_code == "emergency_stop"
+    def test_unreadable_broker_sends_nothing(self, db, tmp_path, capsys) -> None:
+        engine, url = db
+        broker = _FakeBroker([_held("EUR_USD")], unreadable=True)
+        assert self._flat(broker, url, tmp_path) is False
+        assert broker.requests == []
+        assert "STILL OPEN: unknown" in capsys.readouterr().err
+        assert self._closed(engine) == {}
 
-    def test_closes_multiple_open_positions(self) -> None:
-        from scripts.ctl import _do_emergency_flat_positions  # type: ignore[import]
+    def test_lost_reply_is_looked_up(self, db, tmp_path) -> None:
+        engine, url = db
+        broker = _FakeBroker([_held("EUR_USD"), _held("USD_JPY")], lost=True)
+        assert self._flat(broker, url, tmp_path) is True
+        assert set(self._closed(engine)) == {"o1", "o2"}
 
-        engine = _make_db_engine()
-        _seed_open_position(engine, order_id="o1", instrument="EUR_USD")
-        _seed_open_position(engine, order_id="o2", instrument="USD_JPY")
+    def test_db_position_the_broker_does_not_hold_is_not_recorded_closed(
+        self, db, tmp_path, capsys
+    ) -> None:
+        engine, url = db
+        assert self._flat(_FakeBroker([_held("EUR_USD")]), url, tmp_path) is False
+        assert "USD_JPY long 1000: open in the DB" in capsys.readouterr().err
+        assert set(self._closed(engine)) == {"o1"}
 
-        count = _do_emergency_flat_positions(
-            account_id="acc-1",
-            engine=engine,
-            clock=FixedClock(_FIXED_AT),
-        )
+    def test_broken_database_does_not_block_the_broker_side(self, tmp_path, capsys) -> None:
+        broker = _FakeBroker([_held("EUR_USD")])
+        assert self._flat(broker, "not a url", tmp_path) is False
+        assert broker.held == {}
+        assert "closes were not recorded" in capsys.readouterr().err
 
-        assert count == 2
-        assert len(self._close_events(engine)) == 2
+    def test_no_database_configured_is_said_but_is_not_a_failure(self, tmp_path, capsys) -> None:
+        broker = _FakeBroker([_held("EUR_USD")])
+        assert self._flat(broker, "", tmp_path) is True
+        assert broker.held == {}
+        assert "DATABASE_URL not set" in capsys.readouterr().out
 
-    def test_no_positions_returns_zero(self) -> None:
-        from scripts.ctl import _do_emergency_flat_positions  # type: ignore[import]
-
-        engine = _make_db_engine()
-        count = _do_emergency_flat_positions(
-            account_id="acc-1",
-            engine=engine,
-            clock=FixedClock(_FIXED_AT),
-        )
-        assert count == 0
-
-
-class TestEmergencyFlatCallsPositionClose:
-    """G-2 fix: _do_emergency_flat() calls position close when env has DB URL."""
-
-    def test_env_with_db_url_closes_open_positions(self, journal, notifier, tmp_path) -> None:
+    def test_rejected_2fa_sends_nothing(self, journal, notifier) -> None:
         from scripts.ctl import _do_emergency_flat  # type: ignore[import]
 
-        engine = _make_db_engine()
-        _seed_open_position(engine, order_id="o1", instrument="EUR_USD")
-
-        # Patch create_engine via env injection + monkeypatching is complex;
-        # instead verify via a spy on _do_emergency_flat_positions.
-        from unittest.mock import patch
-
-        j, _ = journal
-        notifier_obj, _ = notifier
-        pm = _FakeProcessManager(running=False)
-
-        closed_counts = []
-
-        def _spy_positions(**kwargs):
-            closed_counts.append(kwargs.get("account_id"))
-            return 1
-
-        with patch("scripts.ctl._do_emergency_flat_positions", side_effect=_spy_positions):
-            result = _do_emergency_flat(
-                FixedTwoFactor(True),
-                notifier=notifier_obj,
-                clock=FixedClock(_FIXED_AT),
-                journal=j,
-                process_manager=pm,
-                env={"DATABASE_URL": "sqlite:///:memory:", "OANDA_ACCOUNT_ID": "acc-1"},
-            )
-
-        assert result is True
-        assert closed_counts == ["acc-1"]
-
-    def test_missing_database_url_skips_position_close(self, journal, notifier) -> None:
-        from unittest.mock import patch
-
-        from scripts.ctl import _do_emergency_flat  # type: ignore[import]
-
-        j, _ = journal
-        notifier_obj, _ = notifier
-        pm = _FakeProcessManager(running=False)
-        calls = []
-
-        def _spy(**kwargs):
-            calls.append(1)
-            return 0
-
-        with patch("scripts.ctl._do_emergency_flat_positions", side_effect=_spy):
-            result = _do_emergency_flat(
-                FixedTwoFactor(True),
-                notifier=notifier_obj,
-                clock=FixedClock(_FIXED_AT),
-                journal=j,
-                process_manager=pm,
-                env={"OANDA_ACCOUNT_ID": "acc-1"},  # DATABASE_URL missing
-            )
-
-        assert result is True
-        assert calls == []  # position close NOT called
-
-    def test_rejected_2fa_skips_position_close(self, journal, notifier) -> None:
-        from unittest.mock import patch
-
-        from scripts.ctl import _do_emergency_flat  # type: ignore[import]
-
-        j, _ = journal
-        notifier_obj, _ = notifier
-        pm = _FakeProcessManager(running=False)
-        calls = []
-
-        def _noop_flat(**_kw):
-            calls.append(1)
-            return 0
-
-        with patch("scripts.ctl._do_emergency_flat_positions", side_effect=_noop_flat):
-            result = _do_emergency_flat(
-                FixedTwoFactor(False),
-                notifier=notifier_obj,
-                clock=FixedClock(_FIXED_AT),
-                journal=j,
-                process_manager=pm,
-                env={"DATABASE_URL": "sqlite:///:memory:", "OANDA_ACCOUNT_ID": "acc-1"},
-            )
-
+        broker = _FakeBroker([_held("EUR_USD")])
+        result = _do_emergency_flat(
+            FixedTwoFactor(False),
+            notifier=notifier[0],
+            clock=FixedClock(_FIXED_AT),
+            journal=journal[0],
+            process_manager=_FakeProcessManager(running=False),
+            env={},
+            broker=broker,
+        )
         assert result is False
-        assert calls == []  # 2FA rejected → position close never reached
+        assert broker.requests == []
